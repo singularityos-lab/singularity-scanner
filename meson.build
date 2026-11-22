@@ -45,6 +45,33 @@ if fs.exists('data/icons/dev.sinty.scanner.svg')
   )
 endif
 
+iride = find_program('iride', required: get_option('iride'))
+if iride.found()
+  custom_target('iride-icon',
+    input: 'data/icons/iride/iride.json',
+    output: 'dev.sinty.scanner.iride',
+    depend_files: files(
+      'data/icons/iride/layers/000.svg',
+      'data/icons/iride/layers/001.svg',
+      'data/icons/iride/layers/002.svg',
+      'data/icons/iride/layers/003.svg',
+      'data/icons/iride/layers/004.svg',
+      'data/icons/iride/layers/005.svg',
+      'data/icons/iride/layers/006.svg',
+      'data/icons/iride/layers/007.svg',
+      'data/icons/iride/layers/008.svg',
+      'data/icons/iride/layers/009.svg',
+      'data/icons/iride/layers/010.svg',
+      'data/icons/iride/layers/011.svg',
+      'data/icons/iride/layers/012.svg',
+      'data/icons/iride/layers/013.svg',
+    ),
+    command: [iride, 'build', meson.current_source_dir() / 'data' / 'icons' / 'iride', '@OUTPUT@'],
+    install: true,
+    install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'apps'
+  )
+endif
+
 test_export = executable('export-test', files('src/scan.vala', 'src/export.vala', 'tests/export_test.vala'),
   vala_args: ['--vapidir=' + meson.current_source_dir() / 'vapi', '--pkg=sanebridge', '--pkg=pdfhelper'],
   include_directories: include_directories('src'),
