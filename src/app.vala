@@ -2,7 +2,7 @@ using Gtk;
 
 namespace Singularity.Apps.Scanner {
 
-    public class ScannerApp : Singularity.Application, Singularity.Migration.Migratable {
+    public class ScannerApp : Singularity.Application, Singularity.Migration.Migratable, Singularity.Startup.Bootable {
         private bool quick_pending;
 
         public ScannerApp () {
@@ -94,7 +94,7 @@ namespace Singularity.Apps.Scanner {
             var quick = new SimpleAction ("quick-scan", null);
             quick.activate.connect (() => {
                 quick_pending = true;
-                activate ();
+                show_window ();
             });
             add_action (quick);
             set_accels_for_action ("app.quit", { "<Control>q" });
@@ -104,7 +104,29 @@ namespace Singularity.Apps.Scanner {
             set_accels_for_action ("win.settings", { "<Control>comma" });
         }
 
-        public override void activate () {
+        public Singularity.Startup.Plan build_plan (Singularity.Startup.Request request) {
+            var plan = new Singularity.Startup.Plan ();
+            plan.version = "scanner-1";
+            if (request.kind == Singularity.Startup.RequestKind.SERVICE) {
+                plan.main ("ready", Singularity.Startup.Category.PREPARE, (c) => {})
+                    .reaches (Singularity.Startup.Milestone.SHELL_READY)
+                    .reaches (Singularity.Startup.Milestone.CONTENT_READY)
+                    .reaches (Singularity.Startup.Milestone.INTERACTIVE);
+                return plan;
+            }
+            plan.main ("window", Singularity.Startup.Category.SHELL, (c) => {
+                c.window = show_window ();
+            }).reaches (Singularity.Startup.Milestone.SHELL_READY)
+              .reaches (Singularity.Startup.Milestone.CONTENT_READY)
+              .reaches (Singularity.Startup.Milestone.INTERACTIVE);
+            return plan;
+        }
+
+        public void handle_request (Singularity.Startup.Request request) {
+            show_window ();
+        }
+
+        private Gtk.Window show_window () {
             var w = get_active_window ();
             if (w == null) w = new ScannerWindow (this);
             w.present ();
@@ -112,6 +134,7 @@ namespace Singularity.Apps.Scanner {
                 quick_pending = false;
                 ((ScannerWindow) w).quick_scan ();
             }
+            return w;
         }
 
         public void prepare_move () throws Singularity.Migration.MigrationError {
