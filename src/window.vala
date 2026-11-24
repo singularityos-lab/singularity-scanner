@@ -111,6 +111,8 @@ namespace Singularity.Apps.Scanner {
         private ScanPage? scanning_page;
         private double launcher_fraction = -1;
 
+        private signal void searched ();
+
         public ScannerWindow (Gtk.Application app) {
             Object (application: app);
             title = _("Document Scanner");
@@ -270,6 +272,9 @@ namespace Singularity.Apps.Scanner {
                 if (service.busy) service.cancel ();
                 return false;
             });
+            ((Widget) this).unrealize.connect (() => {
+                if (!service.busy) service.release ();
+            });
             sync ();
             search.begin ();
         }
@@ -310,9 +315,58 @@ namespace Singularity.Apps.Scanner {
                 yield load_options ();
             }
             sync ();
+            searched ();
             if (quick_pending) {
                 quick_pending = false;
                 if (options != null) start_scan (feeder_selected ());
+            }
+        }
+
+        public void prepare_move () throws Singularity.Migration.MigrationError {
+            if (service.busy) throw new Singularity.Migration.MigrationError.UNSUPPORTED (_("Wait for the scan to finish before moving Document Scanner"));
+        }
+
+        public Variant save_migration () {
+            var list = new VariantBuilder (new VariantType ("a(iiiiay)"));
+            foreach (var p in pages) {
+                var png = p.texture ().save_to_png_bytes ();
+                list.add ("(iiii@ay)", p.width, p.height, p.dpi, p.rotation, new Variant.from_bytes (VariantType.BYTESTRING, png, true));
+            }
+            var d = new VariantDict ();
+            d.insert_value ("pages", list.end ());
+            d.insert_value ("dirty", new Variant.boolean (dirty));
+            return d.end ();
+        }
+
+        public async void restore_migration (Variant data) throws Error {
+            var d = new VariantDict (data);
+            var list = d.lookup_value ("pages", new VariantType ("a(iiiiay)"));
+            if (list != null) {
+                var it = list.iterator ();
+                int width, height, dpi, rotation;
+                Variant png;
+                while (it.next ("(iiii@ay)", out width, out height, out dpi, out rotation, out png)) {
+                    var texture = Gdk.Texture.from_bytes (png.get_data_as_bytes ());
+                    if (texture.width != width || texture.height != height) throw new Singularity.Migration.MigrationError.INVALID (_("A scanned page could not be read"));
+                    var page = new ScanPage (width, height, dpi);
+                    var downloader = new Gdk.TextureDownloader (texture);
+                    downloader.set_format (Gdk.MemoryFormat.R8G8B8);
+                    size_t stride;
+                    var bytes = downloader.download_bytes (out stride);
+                    unowned uint8[] pixels = bytes.get_data ();
+                    for (int y = 0; y < height; y++) Memory.copy (&page.rgb[y * width * 3], &pixels[y * stride], width * 3);
+                    page.rotation = rotation;
+                    page.rows_done = height;
+                    page.complete = true;
+                    add_page (page);
+                }
+            }
+            var flag = d.lookup_value ("dirty", VariantType.BOOLEAN);
+            dirty = flag != null && flag.get_boolean ();
+            if (searching) {
+                ulong id = searched.connect (() => restore_migration.callback ());
+                yield;
+                disconnect (id);
             }
         }
 

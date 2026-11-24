@@ -2,7 +2,7 @@ using Gtk;
 
 namespace Singularity.Apps.Scanner {
 
-    public class ScannerApp : Singularity.Application {
+    public class ScannerApp : Singularity.Application, Singularity.Migration.Migratable {
         private bool quick_pending;
 
         public ScannerApp () {
@@ -112,6 +112,37 @@ namespace Singularity.Apps.Scanner {
                 quick_pending = false;
                 ((ScannerWindow) w).quick_scan ();
             }
+        }
+
+        public void prepare_move () throws Singularity.Migration.MigrationError {
+            foreach (var w in get_windows ()) {
+                if (w is ScannerWindow) ((ScannerWindow) w).prepare_move ();
+            }
+        }
+
+        public Variant save_model () {
+            return new VariantDict ().end ();
+        }
+
+        public async void restore_model (Variant model) throws Error {
+        }
+
+        public string window_kind (Gtk.Window w) {
+            return (w is ScannerWindow) ? "scanner" : "";
+        }
+
+        public Variant save_window (Gtk.Window w) {
+            return ((ScannerWindow) w).save_migration ();
+        }
+
+        public async Gtk.Window? rebuild_window (string kind, Variant data) throws Error {
+            if (kind != "scanner") return null;
+            foreach (var old in get_windows ().copy ()) {
+                if (old is ScannerWindow) old.destroy ();
+            }
+            var w = new ScannerWindow (this);
+            yield w.restore_migration (data);
+            return w;
         }
 
         private const string CSS = """

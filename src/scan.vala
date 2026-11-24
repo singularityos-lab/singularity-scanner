@@ -247,6 +247,13 @@ namespace Singularity.Apps.Scanner {
             return result;
         }
 
+        public void release () {
+            lock.lock ();
+            handle = null;
+            handle_name = "";
+            lock.unlock ();
+        }
+
         public void cancel () {
             AtomicInt.set (ref cancelled, 1);
             unowned SaneBridge.Device? h = handle;
