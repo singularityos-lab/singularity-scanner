@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Apps.Scanner {
 
@@ -126,7 +126,7 @@ namespace Singularity.Apps.Scanner {
             show_window ();
         }
 
-        private Gtk.Window show_window () {
+        private Sit.Window show_window () {
             var w = get_active_window ();
             if (w == null) w = new ScannerWindow (this);
             w.present ();
@@ -150,15 +150,15 @@ namespace Singularity.Apps.Scanner {
         public async void restore_model (Variant model) throws Error {
         }
 
-        public string window_kind (Gtk.Window w) {
+        public string window_kind (Sit.Window w) {
             return (w is ScannerWindow) ? "scanner" : "";
         }
 
-        public Variant save_window (Gtk.Window w) {
+        public Variant save_window (Sit.Window w) {
             return ((ScannerWindow) w).save_migration ();
         }
 
-        public async Gtk.Window? rebuild_window (string kind, Variant data) throws Error {
+        public async Sit.Window? rebuild_window (string kind, Variant data) throws Error {
             if (kind != "scanner") return null;
             foreach (var old in get_windows ().copy ()) {
                 if (old is ScannerWindow) old.destroy ();

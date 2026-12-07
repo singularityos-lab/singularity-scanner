@@ -8,7 +8,7 @@ fs = import('fs')
 add_project_arguments('-DGETTEXT_PACKAGE="singularity-scanner"', language: 'c')
 subdir('po')
 
-gtk_dep = dependency('gtk4')
+gtk_dep = dependency('sit-1')
 gee_dep = dependency('gee-0.8')
 cairo_dep = dependency('cairo')
 sane_dep = dependency('sane-backends')

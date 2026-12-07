@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.Apps.Scanner {
@@ -42,7 +42,7 @@ namespace Singularity.Apps.Scanner {
             minimum = natural = width.clamp (110, 380);
         }
 
-        protected override void snapshot (Gtk.Snapshot snapshot) {
+        protected override void snapshot (Sit.Snapshot snapshot) {
             float w = get_width (), h = get_height ();
             var tex = page.texture ();
             snapshot.save ();
@@ -113,7 +113,7 @@ namespace Singularity.Apps.Scanner {
 
         private signal void searched ();
 
-        public ScannerWindow (Gtk.Application app) {
+        public ScannerWindow (Sit.Application app) {
             Object (application: app);
             title = _("Document Scanner");
             set_default_size (1000, 720);
@@ -621,7 +621,7 @@ namespace Singularity.Apps.Scanner {
         private delegate void Then ();
 
         private void confirm_discard (owned Then then) {
-            var dlg = new ConfirmDialog ((Gtk.Application) application, _("Discard the Scanned Pages?"), "user-trash-symbolic",
+            var dlg = new ConfirmDialog ((Sit.Application) application, _("Discard the Scanned Pages?"), "user-trash-symbolic",
                 _("The pages have not been saved."), _("Discard"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.set_secondary (_("Save"), ConfirmDialog.ActionStyle.SUGGESTED);
             dlg.transient_for = this;
@@ -678,7 +678,7 @@ namespace Singularity.Apps.Scanner {
                         show_toast (_("Saved %s").printf (Path.get_basename (path)));
                     }
                 } catch (Error e) {
-                    if (e is Gtk.DialogError.DISMISSED) return;
+                    if (e is Sit.DialogError.DISMISSED) return;
                     show_error (_("Could Not Save"), e.message);
                 }
             });
@@ -826,7 +826,7 @@ namespace Singularity.Apps.Scanner {
 
         private void open_settings () {
             if (service.busy) return;
-            var dlg = new ConfirmDialog ((Gtk.Application) application, _("Scan Settings"), null, null, _("Done"), ConfirmDialog.ActionStyle.SUGGESTED);
+            var dlg = new ConfirmDialog ((Sit.Application) application, _("Scan Settings"), null, null, _("Done"), ConfirmDialog.ActionStyle.SUGGESTED);
             dlg.transient_for = this;
             dlg.modal = true;
             dlg.set_default_size (440, 0);
@@ -910,7 +910,7 @@ namespace Singularity.Apps.Scanner {
         }
 
         private void show_error (string title, string message) {
-            var dlg = new ConfirmDialog.message ((Gtk.Application) application, title, "dialog-error-symbolic", message);
+            var dlg = new ConfirmDialog.message ((Sit.Application) application, title, "dialog-error-symbolic", message);
             dlg.transient_for = this;
             dlg.present ();
         }
