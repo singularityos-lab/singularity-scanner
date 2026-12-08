@@ -125,7 +125,7 @@ namespace Singularity.Apps.Scanner {
             none_page = new WelcomePage ();
             none_page.app_icon_name = "dev.sinty.scanner";
             none_page.title = _("Document Scanner");
-            none_page.subtitle = _("Looking for scanners. This can take a few seconds for scanners on the network.");
+            none_page.subtitle = _("Searching for scanners…");
             none_page.add_action ("printer", _("Look Again"), _("Search for scanners once more"), () => search.begin ());
             stack.add_named (none_page, "none");
 
@@ -302,13 +302,13 @@ namespace Singularity.Apps.Scanner {
         private async void search () {
             if (searching) return;
             searching = true;
-            none_page.subtitle = _("Looking for scanners. This can take a few seconds for scanners on the network.");
+            none_page.subtitle = _("Searching for scanners…");
             sync ();
             yield service.refresh ();
             searching = false;
             if (service.devices.size > 0 && current_device () == null) settings.device = service.devices[0].name;
             if (service.devices.size == 0) {
-                none_page.subtitle = _("No scanner found. Connect a scanner and turn it on, or check that it is on the same network.");
+                none_page.subtitle = _("No scanner found. Check that it is connected and on, or on the same network.");
                 options = null;
                 quick_pending = false;
             } else {
@@ -347,7 +347,7 @@ namespace Singularity.Apps.Scanner {
                 Variant png;
                 while (it.next ("(iiii@ay)", out width, out height, out dpi, out rotation, out png)) {
                     var texture = Gdk.Texture.from_bytes (png.get_data_as_bytes ());
-                    if (texture.width != width || texture.height != height) throw new Singularity.Migration.MigrationError.INVALID (_("A scanned page could not be read"));
+                    if (texture.width != width || texture.height != height) throw new Singularity.Migration.MigrationError.INVALID (_("Couldn't read a scanned page"));
                     var page = new ScanPage (width, height, dpi);
                     var downloader = new Gdk.TextureDownloader (texture);
                     downloader.set_format (Gdk.MemoryFormat.R8G8B8);
@@ -408,7 +408,7 @@ namespace Singularity.Apps.Scanner {
             string? err;
             options = yield service.options (settings.device, out err);
             if (options == null) {
-                show_error (_("The Scanner Is Not Available"), err ?? _("The scanner could not be opened."));
+                show_error (_("The Scanner Is Not Available"), err ?? _("Couldn't open the scanner."));
                 return;
             }
             if (!contains (options.sources, settings.source)) settings.source = options.sources.length > 0 ? pick_source (options.sources) : "";

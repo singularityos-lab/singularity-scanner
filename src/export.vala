@@ -68,7 +68,7 @@ namespace Singularity.Apps.Scanner {
                 double ph = pix.height * 72.0 / page.dpi;
                 if (pdf == null) {
                     pdf = new Cairo.PdfSurface (path, pw, ph);
-                    if (pdf.status () != Cairo.Status.SUCCESS) throw new IOError.FAILED (_("The file could not be written."));
+                    if (pdf.status () != Cairo.Status.SUCCESS) throw new IOError.FAILED (_("Couldn't write the file."));
                     pdf.set_metadata (Cairo.PdfMetadata.CREATOR, "Singularity Document Scanner");
                     cr = new Cairo.Context (pdf);
                 } else {
@@ -90,7 +90,7 @@ namespace Singularity.Apps.Scanner {
                 cr.show_page ();
             }
             pdf.finish ();
-            if (pdf.status () != Cairo.Status.SUCCESS) throw new IOError.FAILED (_("The file could not be written."));
+            if (pdf.status () != Cairo.Status.SUCCESS) throw new IOError.FAILED (_("Couldn't write the file."));
         }
     }
 }
