@@ -240,7 +240,7 @@ namespace Singularity.Apps.Scanner {
                     int i = index (w, args);
                     var rec = Singularity.TextRecognition.Recognizer.get_default ();
                     if (!rec.available) throw new IOError.NOT_SUPPORTED ("text recognition is not installed");
-                    var result = yield rec.recognize_texture (Gdk.Texture.for_pixbuf (w.agent_pages ()[i].pixbuf ()), null);
+                    var result = yield rec.recognize_texture (Singularity.Imaging.texture_from_pixbuf (w.agent_pages ()[i].pixbuf ()), null);
                     var b = new Json.Builder ();
                     b.begin_object ();
                     b.set_member_name ("page").add_int_value (i + 1);

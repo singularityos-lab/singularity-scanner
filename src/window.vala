@@ -51,13 +51,13 @@ namespace Singularity.Apps.Scanner {
             bool turned = page.rotation == 90 || page.rotation == 270;
             float bw = turned ? h : w, bh = turned ? w : h;
             var rect = Graphene.Rect ().init (-bw / 2, -bh / 2, bw, bh);
-            snapshot.append_scaled_texture (tex, Gsk.ScalingFilter.TRILINEAR, rect);
+            snapshot.append_scaled_texture (tex, Sit.ScalingFilter.TRILINEAR, rect);
             if (!page.complete && page.height > 0) {
                 float y = -bh / 2 + bh * page.rows_done / page.height;
-                var accent = Gdk.RGBA ();
+                var accent = Sit.RGBA ();
                 accent.parse ("#3584e4");
                 var style = get_style_context ();
-                Gdk.RGBA found;
+                Sit.RGBA found;
                 if (style.lookup_color ("accent_bg_color", out found)) accent = found;
                 snapshot.append_color (accent, Graphene.Rect ().init (-bw / 2, y - 1.5f, bw, 3));
             }
@@ -166,7 +166,7 @@ namespace Singularity.Apps.Scanner {
 
             var keys = new EventControllerKey ();
             keys.key_pressed.connect ((keyval, code, state) => {
-                if (keyval == Gdk.Key.Delete && selected () != null && stack.visible_child_name == "pages") {
+                if (keyval == Sit.Key.Delete && selected () != null && stack.visible_child_name == "pages") {
                     remove_page (selected ());
                     return true;
                 }
@@ -346,11 +346,11 @@ namespace Singularity.Apps.Scanner {
                 int width, height, dpi, rotation;
                 Variant png;
                 while (it.next ("(iiii@ay)", out width, out height, out dpi, out rotation, out png)) {
-                    var texture = Gdk.Texture.from_bytes (png.get_data_as_bytes ());
+                    var texture = Sit.Texture.from_bytes (png.get_data_as_bytes ());
                     if (texture.width != width || texture.height != height) throw new Singularity.Migration.MigrationError.INVALID (_("Couldn't read a scanned page"));
                     var page = new ScanPage (width, height, dpi);
-                    var downloader = new Gdk.TextureDownloader (texture);
-                    downloader.set_format (Gdk.MemoryFormat.R8G8B8);
+                    var downloader = new Sit.TextureDownloader (texture);
+                    downloader.set_format (Sit.MemoryFormat.R8G8B8);
                     size_t stride;
                     var bytes = downloader.download_bytes (out stride);
                     unowned uint8[] pixels = bytes.get_data ();
@@ -672,10 +672,10 @@ namespace Singularity.Apps.Scanner {
                     Export.save (list, path);
                     if (list.size == pages.size) dirty = false;
                     if (fmt == ExportFormat.PDF && Singularity.TextRecognition.Recognizer.get_default ().available) {
-                        show_toast (_("Recognizing text in %s").printf (Path.get_basename (path)));
+                        show_toast (_("Recognizing text in %s").printf (GLib.Path.get_basename (path)));
                         make_searchable.begin (list, path);
                     } else {
-                        show_toast (_("Saved %s").printf (Path.get_basename (path)));
+                        show_toast (_("Saved %s").printf (GLib.Path.get_basename (path)));
                     }
                 } catch (Error e) {
                     if (e is Sit.DialogError.DISMISSED) return;
@@ -686,7 +686,7 @@ namespace Singularity.Apps.Scanner {
 
         private async void page_text (ScanPage page, bool to_write) {
             try {
-                var result = yield Singularity.TextRecognition.Recognizer.get_default ().recognize_texture (Gdk.Texture.for_pixbuf (page.pixbuf ()), null);
+                var result = yield Singularity.TextRecognition.Recognizer.get_default ().recognize_texture (Singularity.Imaging.texture_from_pixbuf (page.pixbuf ()), null);
                 string text = result.text.strip ();
                 if (text == "") {
                     show_toast (_("No text found on this page"));
@@ -697,14 +697,14 @@ namespace Singularity.Apps.Scanner {
                     show_toast (_("Text copied"));
                     return;
                 }
-                string dir = Path.build_filename (Environment.get_user_cache_dir (), "singularity", "scanner-text");
+                string dir = GLib.Path.build_filename (Environment.get_user_cache_dir (), "singularity", "scanner-text");
                 DirUtils.create_with_parents (dir, 0700);
-                string path = Path.build_filename (dir, _("Scanned Text %s.txt").printf (new DateTime.now_local ().format ("%Y-%m-%d %H-%M-%S")));
+                string path = GLib.Path.build_filename (dir, _("Scanned Text %s.txt").printf (new DateTime.now_local ().format ("%Y-%m-%d %H-%M-%S")));
                 FileUtils.set_contents (path, text + "\n");
                 var write = new DesktopAppInfo ("dev.sinty.write.desktop");
                 var files = new GLib.List<File> ();
                 files.append (File.new_for_path (path));
-                if (write != null) write.launch (files, Gdk.Display.get_default ().get_app_launch_context ());
+                if (write != null) write.launch (files, Sit.Display.get_default ().get_app_launch_context ());
                 else new FileLauncher (File.new_for_path (path)).launch.begin (this, null);
             } catch (Error e) {
                 show_error (_("Could Not Recognize Text"), e.message);
@@ -714,9 +714,9 @@ namespace Singularity.Apps.Scanner {
         private async void make_searchable (Gee.List<ScanPage> list, string path) {
             try {
                 int found = yield Export.add_text_layer (list, path);
-                show_toast (found > 0 ? _("Saved %s, the text is searchable").printf (Path.get_basename (path)) : _("Saved %s").printf (Path.get_basename (path)));
+                show_toast (found > 0 ? _("Saved %s, the text is searchable").printf (GLib.Path.get_basename (path)) : _("Saved %s").printf (GLib.Path.get_basename (path)));
             } catch (Error e) {
-                show_toast (_("Saved %s without searchable text").printf (Path.get_basename (path)));
+                show_toast (_("Saved %s without searchable text").printf (GLib.Path.get_basename (path)));
                 warning ("Scanner: text layer failed: %s", e.message);
             }
         }
@@ -782,7 +782,7 @@ namespace Singularity.Apps.Scanner {
 
         internal void agent_saved (Gee.List<ScanPage> list, string path) {
             if (list.size == pages.size) dirty = false;
-            show_toast (_("Saved %s").printf (Path.get_basename (path)));
+            show_toast (_("Saved %s").printf (GLib.Path.get_basename (path)));
         }
 
         private static string mode_label (string mode) {

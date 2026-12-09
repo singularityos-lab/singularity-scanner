@@ -9,7 +9,7 @@ namespace Singularity.Apps.Scanner {
         public bool complete { get; set; }
         public uint8[] rgb;
         public Mutex mutex = Mutex ();
-        private Gdk.Texture? cached;
+        private Sit.Texture? cached;
 
         public signal void changed ();
 
@@ -45,10 +45,10 @@ namespace Singularity.Apps.Scanner {
             changed ();
         }
 
-        public Gdk.Texture texture () {
+        public Sit.Texture texture () {
             if (cached == null) {
                 mutex.lock ();
-                cached = new Gdk.MemoryTexture (width, height, Gdk.MemoryFormat.R8G8B8, new Bytes (rgb), width * 3);
+                cached = new Sit.MemoryTexture (width, height, Sit.MemoryFormat.R8G8B8, new Bytes (rgb), width * 3);
                 mutex.unlock ();
             }
             return cached;

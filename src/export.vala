@@ -20,7 +20,7 @@ namespace Singularity.Apps.Scanner {
             int found = 0;
             for (int i = 0; i < list.size && i < doc.page_count (); i++) {
                 var pix = list[i].pixbuf ();
-                var result = yield recognizer.recognize_texture (Gdk.Texture.for_pixbuf (pix), null);
+                var result = yield recognizer.recognize_texture (Singularity.Imaging.texture_from_pixbuf (pix), null);
                 double[] box = doc.page_box (i);
                 double pw = box[2] - box[0], ph = box[3] - box[1];
                 double sx = pw / pix.width, sy = ph / pix.height;
@@ -76,7 +76,7 @@ namespace Singularity.Apps.Scanner {
                 }
                 var image = new Cairo.ImageSurface (Cairo.Format.RGB24, pix.width, pix.height);
                 var icr = new Cairo.Context (image);
-                Gdk.cairo_set_source_pixbuf (icr, pix, 0, 0);
+                Singularity.Imaging.cairo_set_source_pixbuf (icr, pix, 0, 0);
                 icr.paint ();
                 image.flush ();
                 uint8[] jpeg;
