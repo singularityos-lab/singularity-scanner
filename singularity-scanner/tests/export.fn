@@ -87,7 +87,8 @@ test "/export/pdf" {
     expect(data.At(0) == 37)
     expect(data.At(1) == 80)
     expect(containsText(data, "/DCTDecode"))
-    var document = pdf.OpenFile(path, "") else error { panic(error.Message) }
+    const opened = pdf.OpenFile(path, "") else error { panic(error.Message) }
+    var document = opened
     expect(document.PageCount() == 2)
     const box = document.PageBox(1, "MediaBox")
     expect(box.At(2) == 792.0)
