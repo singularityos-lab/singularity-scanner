@@ -2,9 +2,16 @@ package main
 
 import sinty
 import sinty.i18n
+import sit.gio as gio
 
 fn main(args [String]) i32 {
     i18n.SetLocale("singularity-scanner", i18n.ProgramLocaleDirectory())
+    var options = sinty.NewAppOptions("singularity-scanner")
+    options.Add("quick-scan", "", gio.Gettext("Scan with the last settings"), "")
+    match options.Settle(args) {
+        Some(status): { return status }
+        None: {}
+    }
     sinty.RunApp<ScannerApp>(
         applicationId(),
         "singularity-scanner",
