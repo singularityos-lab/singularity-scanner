@@ -610,7 +610,11 @@ fn answerSave(job intentJob, pages col.Vec<i32>, path String, files texts.List, 
             job.Fail(.Failed, error.Message)
             return
         }
-        if written.Len() == 0 {
+        const size = written.Len() else {
+            job.Fail(.Failed, file + " is empty")
+            return
+        }
+        if size == 0 {
             job.Fail(.Failed, file + " is empty")
             return
         }
@@ -620,10 +624,11 @@ fn answerSave(job intentJob, pages col.Vec<i32>, path String, files texts.List, 
     writer.EndArray()
     writeInt(&writer, "pages", pages.Len())
     if FormatFromPath(path) == .Pdf {
-        var document = pdf.OpenFile(path, "") else error {
+        const opened = pdf.OpenFile(path, "") else error {
             job.Fail(.Failed, error.Message)
             return
         }
+        var document = $opened
         const count = document.PageCount()
         if count != pages.Len() {
             job.Fail(.Failed, path + " has " + format.I64(i64.From(count)) + " pages, not " + format.I64(i64.From(pages.Len())))
