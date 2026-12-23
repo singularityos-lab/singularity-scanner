@@ -1,0 +1,1501 @@
+package main
+
+import gvariant
+import sinty
+import sinty.collections as col
+import sinty.numeric as num
+import sinty.textrecognition as recognition
+import sit
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+fn pageViewHeight() i32 { 260 }
+
+fn scanBubbleCode() u64 { 1 }
+
+fn closeWindowCode() u64 { 2 }
+
+struct pageCard {
+    page i32
+    child sit.FlowBoxChild
+    caption sit.Label
+    paper sinty.CustomWidget
+}
+
+/// The scanner window and the parts of it that change.
+struct ScannerWindow {
+    Frame sinty.AppWindow
+    stack sit.Stack
+    nonePage sinty.WelcomePage
+    readyPage sinty.WelcomePage
+    feederPage sinty.WelcomePage
+    grid sit.FlowBox
+    scroller sit.ScrolledWindow
+    scanBubble sit.Button
+    settingsBubble sit.Button
+    saveBubble sit.Button
+    clearBubble sit.Button
+    toast sit.Label
+}
+
+struct windowState {
+    settings ScanSettings
+    options Option<DeviceOptions>
+    searching bool
+    dirty bool
+    quickPending bool
+    scanCount i32
+    scanningPage i32
+    launcherFraction f64
+    toastTimer u32
+    cards col.Vec<pageCard>
+    outcomes i32
+    failure Option<String>
+}
+
+fn newWindowState() windowState {
+    windowState {
+        settings = NewScanSettings()
+        options = .None
+        searching = false
+        dirty = false
+        quickPending = false
+        scanCount = 0
+        scanningPage = 0
+        launcherFraction = -1.0
+        toastTimer = 0
+        cards = col.NewVec<pageCard>()
+        outcomes = 0
+        failure = .None
+    }
+}
+
+@threadlocal
+var shownWindow Option<ScannerWindow> = .None
+
+@threadlocal
+var scanner windowState = newWindowState()
+
+@threadlocal
+var searchWaits col.Vec<sinty.Emitter> = col.NewVec<sinty.Emitter>()
+
+@threadlocal
+var searchWaitCodes col.Vec<u64> = col.NewVec<u64>()
+
+@threadlocal
+var continuations col.Map<fn() void> = col.NewMap<fn() void>()
+
+@threadlocal
+var nextContinuation u64 = 0
+
+/// Keeps work to run once; resume runs it. 0 stands for nothing to run.
+fn later($work fn() void) u64 {
+    const id = nextContinuation.Edit(fn(&next u64) u64 {
+        next += 1
+        next + 0
+    })
+    const key = format.U64(id)
+    var pending Option<fn() void> = .Some($work)
+    continuations.Edit(fn(&waiting col.Map<fn() void>) void capture(key, &pending) {
+        const stored = replace pending with .None else { return }
+        waiting.Set(key, $stored)
+    })
+    id
+}
+
+fn resume(id u64) void {
+    if id == 0 return
+    const key = format.U64(id)
+    const taken = continuations.Edit(fn(&waiting col.Map<fn() void>) Option<fn() void> capture(key) {
+        waiting.Remove(key)
+    })
+    const work = taken else { return }
+    work()
+}
+
+fn currentWindow() Option<ScannerWindow> {
+    shownWindow.With(fn(shown Option<ScannerWindow>) Option<ScannerWindow> { shown })
+}
+
+fn scanSettings() ScanSettings {
+    scanner.With(fn(state windowState) ScanSettings { state.settings.Clone() })
+}
+
+fn setScanSettings(settings ScanSettings) void {
+    scanner.Edit(fn(&state windowState) void capture(settings) { state.settings = settings.Clone() })
+}
+
+fn copiedOptions(held Option<DeviceOptions>) Option<DeviceOptions> {
+    match held {
+        Some(options): .Some(options.Clone())
+        None: .None
+    }
+}
+
+fn deviceOptions() Option<DeviceOptions> {
+    scanner.With(fn(state windowState) Option<DeviceOptions> {
+        copiedOptions(state.options)
+    })
+}
+
+fn searchingScanners() bool {
+    scanner.With(fn(state windowState) bool { state.searching })
+}
+
+fn setDirty(dirty bool) void {
+    scanner.Edit(fn(&state windowState) void capture(dirty) { state.dirty = dirty })
+}
+
+fn hasUnsavedPages() bool {
+    listedPages().Len() > 0 && scanner.With(fn(state windowState) bool { state.dirty })
+}
+
+fn hasFeederSource() bool {
+    const options = deviceOptions() else { return false }
+    options.HasFeeder()
+}
+
+fn feederSelected() bool {
+    const options = deviceOptions() else { return false }
+    discard options
+    const source = text.Copy(scanSettings().Source)
+    source != "" && IsFeeder(source)
+}
+
+fn formatted(template String, value String) String {
+    gio.StrdupPrintf(template, [gio.PrintfS(value)])
+}
+
+fn numbered(template String, value i32) String {
+    gio.StrdupPrintf(template, [gio.PrintfD(i64.From(value))])
+}
+
+fn accentColor(paper sit.Widget) sit.Rgba {
+    match paper.LookupColor("accent_bg_color") {
+        Some(found): { return found }
+        None: {}
+    }
+    const standard = sit.ParseRgba("#3584e4") else { sit.Rgba { Red = 0.0 Green = 0.0 Blue = 0.0 Alpha = 1.0 } }
+    standard
+}
+
+fn pageViewWidth(facts PageFacts) i32 {
+    const turned = facts.Rotation == 90 || facts.Rotation == 270
+    const width = if turned { facts.Height } else { facts.Width }
+    const height = if turned { facts.Width } else { facts.Height }
+    const natural = if height > 0 {
+        num.Int(f64.From(pageViewHeight()) * f64.From(width) / f64.From(height))
+    } else {
+        pageViewHeight()
+    }
+    num.MinInt(num.MaxInt(natural, 110), 380)
+}
+
+fn drawPage(paper sit.Widget, snapshot sinty.Snapshot, page i32, width i32, height i32) void {
+    const texture = pageTexture(page) else { return }
+    const facts = pageFacts(page)
+    const w = f64.From(width)
+    const h = f64.From(height)
+    snapshot.Native.Save()
+    snapshot.Native.Translate(w / 2.0, h / 2.0)
+    snapshot.Native.Rotate(f64.From(facts.Rotation))
+    const turned = facts.Rotation == 90 || facts.Rotation == 270
+    const across = if turned { h } else { w }
+    const down = if turned { w } else { h }
+    snapshot.Native.AppendScaledTexture(texture, .Best, -across / 2.0, -down / 2.0, across, down)
+    if !facts.Complete && facts.Height > 0 {
+        const y = -down / 2.0 + down * f64.From(facts.RowsDone) / f64.From(facts.Height)
+        snapshot.Native.AppendColor(accentColor(paper), -across / 2.0, y - 1.5, across, 3.0)
+    }
+    snapshot.Native.Restore()
+}
+
+fn newPageView(page i32) sinty.CustomWidget {
+    const paper = sinty.NewCustomWidget("scan-paper")
+    paper.Widget.SetOverflow(.Hidden)
+    paper.OnMeasure(fn(axis i32, forSize i32) sinty.Measure capture(page) {
+        discard forSize
+        const size = if axis == 1 { pageViewHeight() } else { pageViewWidth(pageFacts(page)) }
+        sinty.Measure { Minimum = size Natural = size }
+    })
+    const widget = paper.Widget
+    paper.OnDraw(fn(snapshot sinty.Snapshot, width i32, height i32) void capture(page, widget) {
+        drawPage(widget, snapshot, page, width, height)
+    })
+    paper
+}
+
+fn cardOf(page i32) Option<pageCard> {
+    scanner.With(fn(state windowState) Option<pageCard> capture(page) {
+        var found Option<pageCard> = .None
+        state.cards.Each(fn(index i32, card pageCard) void capture(page, &found) {
+            discard index
+            if card.page == page { found = .Some(card) }
+        })
+        found
+    })
+}
+
+fn refreshPageView(page i32) void {
+    const card = cardOf(page) else { return }
+    card.paper.Relayout()
+    card.paper.Redraw()
+}
+
+fn sameChild(left sit.FlowBoxChild, right sit.FlowBoxChild) bool {
+    left.Id().Slot == right.Id().Slot && left.Id().Generation == right.Id().Generation
+}
+
+/// Returns the selected page, or 0.
+fn selectedPage() i32 {
+    const window = currentWindow() else { return 0 }
+    var chosen = window.grid.GetSelectedChildren()
+    const child = chosen.PopFront() else { return 0 }
+    scanner.With(fn(state windowState) i32 capture(child) {
+        var page = 0
+        state.cards.Each(fn(index i32, card pageCard) void capture(child, &page) {
+            discard index
+            if sameChild(card.child, child) { page = card.page }
+        })
+        page
+    })
+}
+
+fn addAction(window ScannerWindow, name String, $handler fn() void) void {
+    const command = sit.NewSimpleAction(name, .None)
+    discard command.OnActivate(fn(parameter Option<gvariant.Variant>) void capture($handler) {
+        discard parameter
+        handler()
+    })
+    const commands = window.Frame.ApplicationWindow() else { return }
+    commands.AddAction(command)
+}
+
+fn onSelected(window ScannerWindow, name String, $handler fn(i32) void) void {
+    addAction(window, name, fn() void capture($handler) {
+        const page = selectedPage()
+        if page != 0 { handler(page) }
+    })
+}
+
+fn enableAction(window ScannerWindow, name String, on bool) void {
+    const commands = window.Frame.ApplicationWindow() else { return }
+    const command = commands.LookupAction(name) else { return }
+    command.SetEnabled(on)
+}
+
+fn buildReady(feeder bool) sinty.WelcomePage {
+    const page = sinty.NewWelcomePage(
+        "dev.sinty.scanner",
+        gio.Gettext("Document Scanner"),
+        gio.Gettext("Ready to scan.")
+    )
+    page.AddAction(
+        "x-office-document",
+        gio.Gettext("Scan a Page"),
+        gio.Gettext("Place the page face down on the glass"),
+        fn() void { startScan(false) }
+    )
+    if feeder {
+        page.AddAction(
+            "folder-documents",
+            gio.Gettext("Scan All Pages"),
+            gio.Gettext("Feed a stack of pages through the document feeder"),
+            fn() void { startScan(true) }
+        )
+    }
+    page.AddAction(
+        "printer",
+        gio.Gettext("Scan Settings"),
+        gio.Gettext("Scanner, color, quality and paper size"),
+        fn() void { openSettings() }
+    )
+    page
+}
+
+fn buildGrid() sit.FlowBox {
+    const grid = sit.NewFlowBox()
+    grid.SetSelectionMode(.Single)
+    grid.SetActivateOnSingleClick(false)
+    grid.SetHomogeneous(false)
+    grid.SetMinChildrenPerLine(1)
+    grid.SetMaxChildrenPerLine(8)
+    grid.SetColumnSpacing(28)
+    grid.SetRowSpacing(28)
+    grid.SetValign(.Start)
+    grid.SetMarginTop(28)
+    grid.SetMarginBottom(40)
+    grid.SetMarginStart(40)
+    grid.SetMarginEnd(40)
+    grid
+}
+
+/// Opens the scanner window, without presenting it.
+fn NewScannerWindow(application sinty.Application, emitter sinty.Emitter) ScannerWindow {
+    scanner.Edit(fn(&state windowState) void {
+        state = newWindowState()
+        state.settings.Load()
+    })
+    const frame = sinty.NewAppWindowFor(
+        application,
+        gio.Gettext("Document Scanner"),
+        1000,
+        720,
+        emitter,
+        closeWindowCode()
+    )
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    const nonePage = sinty.NewWelcomePage(
+        "dev.sinty.scanner",
+        gio.Gettext("Document Scanner"),
+        gio.Gettext("Searching for scanners…")
+    )
+    nonePage.AddAction(
+        "printer",
+        gio.Gettext("Look Again"),
+        gio.Gettext("Search for scanners once more"),
+        fn() void { searchScanners(0) }
+    )
+    discard stack.AddNamed(nonePage.Root, "none")
+    const readyPage = buildReady(false)
+    discard stack.AddNamed(readyPage.Root, "ready")
+    const feederPage = buildReady(true)
+    discard stack.AddNamed(feederPage.Root, "ready-feeder")
+    const grid = buildGrid()
+    const scroller = sit.NewScrolledWindow()
+    scroller.SetPolicy(.Never, .Automatic)
+    scroller.SetChild(grid)
+    sinty.ApplyViewEdge(scroller)
+    discard stack.AddNamed(scroller, "pages")
+    const root = sit.NewOverlay()
+    root.SetChild(stack)
+    const toast = buildToast()
+    root.AddOverlay(toast)
+    frame.SetContent(root)
+    const scanBubble = frame.AddBubbleSuggested(gio.Gettext("Scan"), emitter, scanBubbleCode())
+    const settingsBubble = frame.AddBubbleIcon(
+        "emblem-system-symbolic",
+        gio.Gettext("Scan Settings"),
+        fn() void { openSettings() }
+    )
+    const saveBubble = frame.AddBubbleIcon(
+        "document-save-symbolic",
+        gio.Gettext("Save"),
+        fn() void { saveAll() }
+    )
+    const clearBubble = frame.AddBubbleIcon(
+        "edit-clear-all-symbolic",
+        gio.Gettext("Start Over"),
+        fn() void { confirmClear() }
+    )
+    const window = ScannerWindow {
+        Frame = frame
+        stack = stack
+        nonePage = nonePage
+        readyPage = readyPage
+        feederPage = feederPage
+        grid = grid
+        scroller = scroller
+        scanBubble = scanBubble
+        settingsBubble = settingsBubble
+        saveBubble = saveBubble
+        clearBubble = clearBubble
+        toast = toast
+    }
+    shownWindow.Edit(fn(&shown Option<ScannerWindow>) void capture(window) { shown = .Some(window) })
+    addKeys(window)
+    addActions(window)
+    discard grid.OnSelectedChildrenChanged(fn() void { syncActions() })
+    discard frame.Window.OnUnrealize(fn() void {
+        if !serviceBusy() { releaseScanner() }
+    })
+    discard frame.Window.OnDestroy(fn() void capture(frame) { forgetWindow(frame) })
+    syncWindow()
+    searchScanners(0)
+    window
+}
+
+fn forgetWindow(frame sinty.AppWindow) void {
+    const window = currentWindow() else { return }
+    const same = window.Frame.Window.Id().Slot == frame.Window.Id().Slot &&
+        window.Frame.Window.Id().Generation == frame.Window.Id().Generation
+    if !same return
+    shownWindow.Edit(fn(&shown Option<ScannerWindow>) void { shown = .None })
+    const pages = listedPages()
+    pages.Each(fn(index i32, page i32) void {
+        discard index
+        unlistPage(page)
+    })
+}
+
+fn buildToast() sit.Label {
+    const toast = sit.NewLabel("")
+    toast.AddCssClass("scan-toast")
+    toast.SetHalign(.Center)
+    toast.SetValign(.End)
+    toast.SetMarginBottom(28)
+    toast.SetCanTarget(false)
+    toast.SetVisible(false)
+    toast
+}
+
+fn addKeys(window ScannerWindow) void {
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(value u32, code u32, state u32) bool capture(window) {
+        discard code
+        discard state
+        if value != sit.KeyDelete() || window.stack.GetVisibleChildName() != "pages" return false
+        const page = selectedPage()
+        if page == 0 return false
+        removePage(page)
+        true
+    })
+    window.Frame.Window.AddController(keys)
+}
+
+fn addActions(window ScannerWindow) void {
+    addAction(window, "save", fn() void { saveAll() })
+    addAction(window, "scan", fn() void {
+        if !serviceBusy() { startScan(false) }
+    })
+    addAction(window, "scan-all", fn() void {
+        if !serviceBusy() { startScan(true) }
+    })
+    addAction(window, "settings", fn() void { openSettings() })
+    addAction(window, "clear", fn() void { confirmClear() })
+    addAction(window, "refresh", fn() void { searchScanners(0) })
+    addAction(window, "stop", fn() void {
+        if serviceBusy() { cancelScan() }
+    })
+    onSelected(window, "save-page", fn(page i32) void {
+        if pageFacts(page).Complete { savePages(singlePage(page)) }
+    })
+    onSelected(window, "rotate-left", fn(page i32) void { rotatePage(page, 270) })
+    onSelected(window, "rotate-right", fn(page i32) void { rotatePage(page, 90) })
+    onSelected(window, "move-earlier", fn(page i32) void { movePage(page, -1) })
+    onSelected(window, "move-later", fn(page i32) void { movePage(page, 1) })
+    onSelected(window, "delete-page", fn(page i32) void { removePage(page) })
+    addAction(window, "close", fn() void capture(window) { window.Frame.Window.Close() })
+}
+
+fn scanBubblePressed() void {
+    if serviceBusy() {
+        cancelScan()
+        return
+    }
+    startScan(feederSelected())
+}
+
+/// Answers a request to close the window, asking first when pages would be lost.
+fn closeScannerWindow() void {
+    const window = currentWindow() else { return }
+    if hasUnsavedPages() {
+        confirmDiscard(fn() void capture(window) {
+            setDirty(false)
+            window.Frame.Window.Close()
+        })
+        return
+    }
+    if serviceBusy() { cancelScan() }
+    window.Frame.Destroy()
+}
+
+fn onPageStarted(page i32) void {
+    scanner.Edit(fn(&state windowState) void capture(page) { state.scanningPage = page })
+    addPage(page)
+    updateLauncher()
+}
+
+fn onRowsDone(page i32) void {
+    if scanner.With(fn(state windowState) bool capture(page) { state.scanningPage == page }) { updateLauncher() }
+}
+
+fn onPageDone() void {
+    scanner.Edit(fn(&state windowState) void { state.scanCount += 1 })
+    syncWindow()
+    updateLauncher()
+}
+
+fn onScanFinished(failure Option<String>) void {
+    const message = match failure {
+        Some(found): text.Copy(found)
+        None: ""
+    }
+    const failed = hasText(failure)
+    scanner.Edit(fn(&state windowState) void capture(message, failed) {
+        state.scanningPage = 0
+        state.outcomes += 1
+        state.failure = if failed { Option<String>.Some(text.Copy(message)) } else { Option<String>.None }
+    })
+    syncWindow()
+    updateLauncher()
+    if failed { showError(gio.Gettext("Scanning Stopped"), message) }
+}
+
+fn deviceKnown(name String) bool {
+    var known = false
+    serviceDevices().Each(fn(index i32, device DeviceInfo) void capture(name, &known) {
+        discard index
+        if text.Equal(device.Name, name) { known = true }
+    })
+    known
+}
+
+/// Looks for scanners and reads what the chosen one offers, then resumes the continuation.
+fn searchScanners(then u64) void {
+    if searchingScanners() {
+        resume(then)
+        return
+    }
+    scanner.Edit(fn(&state windowState) void { state.searching = true })
+    match currentWindow() {
+        Some(window): window.nonePage.SetSubtitle(gio.Gettext("Searching for scanners…"))
+        None: {}
+    }
+    syncWindow()
+    refreshDevices(fn() void capture(then) { scannersFound(then) })
+}
+
+fn scannersFound(then u64) void {
+    const devices = serviceDevices()
+    scanner.Edit(fn(&state windowState) void { state.searching = false })
+    if devices.Len() == 0 {
+        scanner.Edit(fn(&state windowState) void {
+            state.options = .None
+            state.quickPending = false
+        })
+        match currentWindow() {
+            Some(window): window.nonePage.SetSubtitle(
+                gio.Gettext("No scanner found. Check that it is connected and on, or on the same network.")
+            )
+            None: {}
+        }
+        searchEnded(then)
+        return
+    }
+    if !deviceKnown(scanSettings().Device) {
+        const first = text.Copy(col.At(devices, 0).Name)
+        scanner.Edit(fn(&state windowState) void capture(first) { state.settings.Device = text.Copy(first) })
+    }
+    loadOptions(later(fn() void capture(then) { searchEnded(then) }))
+}
+
+fn searchEnded(then u64) void {
+    syncWindow()
+    wakeSearchWaits()
+    const quick = scanner.Edit(fn(&state windowState) bool {
+        const pending = state.quickPending
+        state.quickPending = false
+        pending
+    })
+    if quick && hasOptions() { startScan(feederSelected()) }
+    resume(then)
+}
+
+fn hasOptions() bool {
+    const options = deviceOptions() else { return false }
+    discard options
+    true
+}
+
+fn wakeSearchWaits() void {
+    var waiting = searchWaits.With(fn(waits col.Vec<sinty.Emitter>) i32 { waits.Len() })
+    while waiting > 0 {
+        const next = searchWaits.Edit(fn(&waits col.Vec<sinty.Emitter>) sinty.Emitter { waits.RemoveAt(0) })
+        const code = searchWaitCodes.Edit(fn(&waits col.Vec<u64>) u64 { waits.RemoveAt(0) })
+        next.Emit(code)
+        waiting -= 1
+    }
+}
+
+/// Posts a code once the current search ends; false when none is running.
+fn waitForSearch(emitter sinty.Emitter, code u64) bool {
+    if !searchingScanners() return false
+    searchWaits.Edit(fn(&waits col.Vec<sinty.Emitter>) void capture(emitter) { waits.Push(emitter) })
+    searchWaitCodes.Edit(fn(&waits col.Vec<u64>) void capture(code) { waits.Push(code) })
+    true
+}
+
+fn loadOptions(then u64) void {
+    loadDeviceOptions(scanSettings().Device, fn(result Result<DeviceOptions, String>) void capture(then) {
+        match result {
+            Ok(options): adoptOptions(options)
+            Err(message): {
+                scanner.Edit(fn(&state windowState) void { state.options = .None })
+                const detail = if message == "" { gio.Gettext("Couldn't open the scanner.") } else { text.Copy(message) }
+                showError(gio.Gettext("The Scanner Is Not Available"), detail)
+            }
+        }
+        resume(then)
+    })
+}
+
+fn adoptOptions(options DeviceOptions) void {
+    var settings = scanSettings()
+    if !options.Sources.Contains(settings.Source) { settings.Source = pickSource(options.Sources) }
+    if !options.Modes.Contains(settings.Mode) { settings.Mode = pickMode(options.Modes) }
+    if options.Resolutions.Len() > 0 && !col.HasInt(options.Resolutions, settings.Resolution) {
+        settings.Resolution = nearest(options.Resolutions, 300)
+    }
+    scanner.Edit(fn(&state windowState) void capture(options) { state.options = .Some(options.Clone()) })
+    setScanSettings(settings)
+    settings.Save()
+}
+
+fn pickSource(sources texts.List) String {
+    if sources.Len() == 0 return ""
+    var index = 0
+    while index < sources.Len() {
+        if text.Contains(gio.Utf8Strdown(sources.At(index)), "flatbed") return sources.At(index)
+        index += 1
+    }
+    sources.At(0)
+}
+
+fn pickMode(modes texts.List) String {
+    if modes.Len() == 0 return ""
+    var index = 0
+    while index < modes.Len() {
+        if gio.Utf8Strdown(modes.At(index)) == "color" return modes.At(index)
+        index += 1
+    }
+    modes.At(0)
+}
+
+fn distance(left i32, right i32) i32 {
+    if left > right return left - right
+    right - left
+}
+
+fn nearest(values col.Vec<i32>, target i32) i32 {
+    var best = col.IntAt(values, 0)
+    var index = 1
+    while index < values.Len() {
+        const value = col.IntAt(values, index)
+        if distance(value, target) < distance(best, target) { best = value }
+        index += 1
+    }
+    best
+}
+
+fn prepareMove() Result<void, sinty.MigrationError> {
+    if !serviceBusy() return .Ok
+    .Err(sinty.MigrationError {
+        Failure = .Unsupported
+        Message = gio.Gettext("Wait for the scan to finish before moving Document Scanner")
+    })
+}
+
+fn savedPage(page i32) sinty.Variant {
+    const facts = pageFacts(page)
+    var entry = sinty.NewVariantBuilder("(iiiiay)")
+    entry.Add(sinty.VariantInt32(facts.Width))
+    entry.Add(sinty.VariantInt32(facts.Height))
+    entry.Add(sinty.VariantInt32(facts.Dpi))
+    entry.Add(sinty.VariantInt32(facts.Rotation))
+    var picture = bytes.FromText("")
+    match pageTexture(page) {
+        Some(texture): {
+            match texture.SaveToPngBytes() {
+                Ok(encoded): { picture = encoded }
+                Err(_): {}
+            }
+        }
+        None: {}
+    }
+    entry.Add(sinty.VariantByteString(picture))
+    entry.End()
+}
+
+fn saveMigration() sinty.Variant {
+    var list = sinty.NewVariantBuilder("a(iiiiay)")
+    const pages = listedPages()
+    var index = 0
+    while index < pages.Len() {
+        list.Add(savedPage(col.IntAt(pages, index)))
+        index += 1
+    }
+    var data = sinty.NewVariantBuilder("a{sv}")
+    data.AddEntry("pages", list.End())
+    data.AddEntry("dirty", sinty.VariantBool(scanner.With(fn(state windowState) bool { state.dirty })))
+    data.End()
+}
+
+/// Puts back the pages of a moved window; false when one cannot be read.
+fn restoreMigration(data sinty.Variant) bool {
+    match data.Lookup("pages") {
+        Some(list): {
+            var index = 0
+            while index < list.Len() {
+                if !restorePage(list.At(index)) return false
+                index += 1
+            }
+        }
+        None: {}
+    }
+    setDirty(data.LookupBool("dirty", false))
+    true
+}
+
+fn restorePage(entry sinty.Variant) bool {
+    const width = entry.At(0).Int32()
+    const height = entry.At(1).Int32()
+    const dpi = entry.At(2).Int32()
+    const rotation = entry.At(3).Int32()
+    const texture = sit.NewTextureFromBytes(entry.At(4).DataAsBytes()) else { return false }
+    if texture.GetWidth() != width || texture.GetHeight() != height return false
+    const pixels = texture.Download(.R8G8B8) else { return false }
+    const source = num.OctetsOf(pixels.Data) else { return false }
+    const stride = i32.From(pixels.Stride) else { return false }
+    var packed = num.NewOctets(0)
+    var y = 0
+    while y < height {
+        packed.AppendRange(source, y * stride, width * 3)
+        y += 1
+    }
+    const page = NewScanPage(width, height, dpi)
+    discard editPage(page, fn(&held ScanPage) void capture(packed, rotation, height) {
+        held.Pixels = packed.Slice(0, packed.Len())
+        held.Rotation = rotation
+        held.RowsDone = height
+        held.Complete = true
+    })
+    addPage(page)
+    true
+}
+
+fn quickScan() void {
+    if serviceBusy() return
+    if searchingScanners() || !hasOptions() {
+        scanner.Edit(fn(&state windowState) void { state.quickPending = true })
+        if !searchingScanners() { searchScanners(0) }
+        return
+    }
+    startScan(feederSelected())
+}
+
+fn updateLauncher() void {
+    const bus = sinty.SessionBus() else { return }
+    const page = scanner.With(fn(state windowState) i32 { state.scanningPage })
+    const visible = serviceBusy() && page != 0
+    const facts = pageFacts(page)
+    var fraction = 0.0
+    if visible && facts.Height > 0 {
+        fraction = num.Max(0.0, num.Min(1.0, f64.From(facts.RowsDone) / f64.From(facts.Height)))
+    }
+    const before = scanner.With(fn(state windowState) f64 { state.launcherFraction })
+    const delta = fraction - before
+    if visible && before >= 0.0 && delta < 0.01 && delta > -0.01 return
+    if !visible && before < 0.0 return
+    const shown = if visible { fraction } else { -1.0 }
+    const count = scanner.Edit(fn(&state windowState) i32 capture(shown) {
+        state.launcherFraction = shown
+        state.scanCount + 0
+    })
+    var props = sinty.NewVariantBuilder("a{sv}")
+    props.AddEntry("progress", sinty.VariantDouble(fraction))
+    props.AddEntry("progress-visible", sinty.VariantBool(visible))
+    props.AddEntry("count", sinty.VariantInt64(i64.From(count)))
+    props.AddEntry("count-visible", sinty.VariantBool(visible && count > 0))
+    if visible {
+        const plural = u64.From(count + 1) else { 1 }
+        const template = gio.Ngettext("Scanning page %d", "Scanning page %d", plural)
+        props.AddEntry("label", sinty.VariantText(numbered(template, count + 1)))
+    }
+    bus.Emit(
+        "/com/canonical/Unity/LauncherEntry",
+        "com.canonical.Unity.LauncherEntry",
+        "Update",
+        sinty.VariantTuple2(sinty.VariantText("application://dev.sinty.scanner.desktop"), props.End())
+    )
+}
+
+fn currentDeviceLabel() String {
+    const chosen = text.Copy(scanSettings().Device)
+    var label = ""
+    serviceDevices().Each(fn(index i32, device DeviceInfo) void capture(chosen, &label) {
+        discard index
+        if device.Name == chosen { label = device.Label() }
+    })
+    label
+}
+
+fn wantedStackPage(haveDevice bool) String {
+    if listedPages().Len() > 0 return "pages"
+    if !haveDevice return "none"
+    if hasFeederSource() return "ready-feeder"
+    "ready"
+}
+
+fn scanBubbleLabel(busy bool) String {
+    if busy return gio.Gettext("Stop")
+    if feederSelected() return gio.Gettext("Scan All")
+    gio.Gettext("Scan")
+}
+
+fn syncWindow() void {
+    const window = currentWindow() else { return }
+    const busy = serviceBusy()
+    const haveDevice = serviceDevices().Len() > 0 && !searchingScanners()
+    const page = wantedStackPage(haveDevice)
+    window.stack.SetVisibleChildName(page)
+    const label = currentDeviceLabel()
+    if label != "" {
+        const subtitle = formatted(gio.Gettext("Scanning with %s"), label)
+        window.readyPage.SetSubtitle(subtitle)
+        window.feederPage.SetSubtitle(subtitle)
+    }
+    window.scanBubble.SetLabel(scanBubbleLabel(busy))
+    window.scanBubble.SetVisible(haveDevice || busy)
+    window.settingsBubble.SetVisible(haveDevice && page == "pages")
+    window.saveBubble.SetVisible(page == "pages" && !busy)
+    window.clearBubble.SetVisible(page == "pages" && !busy)
+    window.settingsBubble.SetSensitive(!busy)
+    renumber()
+    syncActions()
+}
+
+fn positionOf(page i32) i32 {
+    const pages = listedPages()
+    var index = 0
+    while index < pages.Len() {
+        if col.IntAt(pages, index) == page return index
+        index += 1
+    }
+    -1
+}
+
+fn syncActions() void {
+    const window = currentWindow() else { return }
+    const haveDevice = serviceDevices().Len() > 0 && !searchingScanners()
+    const idle = !serviceBusy()
+    const count = listedPages().Len()
+    const hasPages = count > 0 && idle
+    const page = selectedPage()
+    const ready = page != 0 && pageFacts(page).Complete && idle && window.stack.GetVisibleChildName() == "pages"
+    const index = if page != 0 { positionOf(page) } else { -1 }
+    enableAction(window, "scan", haveDevice && idle)
+    enableAction(window, "scan-all", haveDevice && idle && hasFeederSource())
+    enableAction(window, "stop", !idle)
+    enableAction(window, "settings", haveDevice && idle)
+    enableAction(window, "refresh", idle && !searchingScanners())
+    enableAction(window, "save", hasPages)
+    enableAction(window, "clear", hasPages)
+    enableAction(window, "save-page", ready)
+    enableAction(window, "rotate-left", ready)
+    enableAction(window, "rotate-right", ready)
+    enableAction(window, "delete-page", ready)
+    enableAction(window, "move-earlier", ready && index > 0)
+    enableAction(window, "move-later", ready && index >= 0 && index < count - 1)
+}
+
+fn renumber() void {
+    const pages = listedPages()
+    var index = 0
+    while index < pages.Len() {
+        match cardOf(col.IntAt(pages, index)) {
+            Some(card): card.caption.SetLabel(numbered(gio.Gettext("Page %d"), index + 1))
+            None: {}
+        }
+        index += 1
+    }
+}
+
+/// Picks the source a scan needs: the feeder for all pages, the glass for one.
+fn sourceFor(options DeviceOptions, source String, allPages bool) String {
+    const fed = source != "" && IsFeeder(source)
+    if allPages == fed return text.Copy(source)
+    var chosen = text.Copy(source)
+    var index = 0
+    while index < options.Sources.Len() {
+        const candidate = options.Sources.At(index)
+        index += 1
+        if IsFeeder(candidate) != allPages { continue }
+        chosen = candidate
+        if allPages return chosen
+    }
+    chosen
+}
+
+fn startScan(allPages bool) void {
+    var settings = scanSettings()
+    if serviceBusy() || settings.Device == "" return
+    match deviceOptions() {
+        Some(options): { settings.Source = sourceFor(options, settings.Source, allPages) }
+        None: {}
+    }
+    setScanSettings(settings)
+    settings.Save()
+    scanner.Edit(fn(&state windowState) void {
+        state.scanCount = 0
+        state.launcherFraction = -1.0
+    })
+    startScanner(settings, allPages)
+    syncWindow()
+}
+
+fn buildCard(page i32) pageCard {
+    const child = sit.NewFlowBoxChild()
+    child.AddCssClass("scan-card")
+    const box = sit.NewBox(.Vertical, 10)
+    box.SetHalign(.Center)
+    const paper = newPageView(page)
+    box.Append(paper.Widget)
+    const caption = sit.NewLabel("")
+    caption.AddCssClass("dim-label")
+    caption.AddCssClass("caption")
+    box.Append(caption)
+    child.SetChild(box)
+    pageCard { page = page child = child caption = caption paper = paper }
+}
+
+fn addPage(page i32) void {
+    discard editPage(page, fn(&held ScanPage) void { held.Listed = true })
+    setDirty(true)
+    const window = currentWindow() else { return }
+    const card = buildCard(page)
+    scanner.Edit(fn(&state windowState) void capture(card) { state.cards.Push(card) })
+    const click = sit.NewGestureClick()
+    click.SetButton(3)
+    discard click.OnPressed(fn(count i32, x f64, y f64) void capture(page) {
+        discard count
+        pageMenu(page, x, y)
+    })
+    card.child.AddController(click)
+    const press = sit.NewGestureLongPress()
+    discard press.OnPressed(fn(x f64, y f64) void capture(page) { pageMenu(page, x, y) })
+    card.child.AddController(press)
+    window.grid.Append(card.child)
+    syncWindow()
+    discard sit.AddIdle(200, fn() bool capture(card, window) {
+        if !card.child.IsAlive() return false
+        discard card.child.GrabFocus()
+        const adjustment = window.scroller.GetVadjustment()
+        adjustment.SetValue(adjustment.GetUpper())
+        false
+    })
+}
+
+fn pageMenu(page i32, x f64, y f64) void {
+    const window = currentWindow() else { return }
+    const card = cardOf(page) else { return }
+    window.grid.SelectChild(card.child)
+    const menu = sinty.NewContextMenu(card.child)
+    menu.AddItem(gio.Gettext("Rotate Left"), "object-rotate-left-symbolic", fn() void capture(page) { rotatePage(page, 270) })
+    menu.AddItem(gio.Gettext("Rotate Right"), "object-rotate-right-symbolic", fn() void capture(page) { rotatePage(page, 90) })
+    menu.AddSeparator()
+    const index = positionOf(page)
+    if index > 0 {
+        menu.AddItem(gio.Gettext("Move Earlier"), "go-previous-symbolic", fn() void capture(page) { movePage(page, -1) })
+    }
+    if index < listedPages().Len() - 1 {
+        menu.AddItem(gio.Gettext("Move Later"), "go-next-symbolic", fn() void capture(page) { movePage(page, 1) })
+    }
+    menu.AddItem(gio.Gettext("Save This Page"), "document-save-symbolic", fn() void capture(page) { savePages(singlePage(page)) })
+    if recognition.DefaultRecognizer().Available() {
+        menu.AddItem(gio.Gettext("Copy Text"), "edit-copy-symbolic", fn() void capture(page) { pageText(page, false) })
+        menu.AddItem(gio.Gettext("Send Text to Write"), "x-office-document-symbolic", fn() void capture(page) { pageText(page, true) })
+    }
+    menu.AddSeparator()
+    menu.AddStyledItem(gio.Gettext("Delete"), "user-trash-symbolic", "destructive", fn() void capture(page) { removePage(page) })
+    menu.PointAt(num.Int(x), num.Int(y))
+    const popover = menu.Popover
+    discard popover.OnClosed(fn() void capture(popover) {
+        discard sit.AddIdle(200, fn() bool capture(popover) {
+            if popover.IsAlive() { popover.Unparent() }
+            false
+        })
+    })
+    menu.Popup()
+}
+
+fn singlePage(page i32) col.Vec<i32> {
+    var pages = col.NewVec<i32>()
+    pages.Push(page)
+    pages
+}
+
+fn rotatePage(page i32, by i32) void {
+    discard editPage(page, fn(&held ScanPage) void capture(by) { held.Rotation = (held.Rotation + by) % 360 })
+    invalidatePage(page)
+    setDirty(true)
+}
+
+fn movePage(page i32, delta i32) void {
+    const window = currentWindow() else { return }
+    const card = cardOf(page) else { return }
+    const target = positionOf(page) + delta
+    if target < 0 || target >= listedPages().Len() return
+    placePage(page, target)
+    window.grid.Remove(card.child)
+    window.grid.Insert(card.child, target)
+    window.grid.SelectChild(card.child)
+    setDirty(true)
+    renumber()
+    syncActions()
+}
+
+fn dropCard(page i32) void {
+    scanner.Edit(fn(&state windowState) void capture(page) {
+        var index = state.cards.Len() - 1
+        while index >= 0 {
+            var same = false
+            state.cards.Visit(index, fn(card pageCard) void capture(page, &same) { same = card.page == page })
+            if same { discard state.cards.RemoveAt(index) }
+            index -= 1
+        }
+    })
+}
+
+fn removePage(page i32) void {
+    if !pageFacts(page).Complete return
+    const window = currentWindow() else { return }
+    const card = cardOf(page) else { return }
+    dropCard(page)
+    unlistPage(page)
+    window.grid.Remove(card.child)
+    setDirty(listedPages().Len() > 0)
+    syncWindow()
+}
+
+fn confirmClear() void {
+    if listedPages().Len() == 0 return
+    confirmDiscard(fn() void { clearPages() })
+}
+
+fn clearPages() void {
+    const window = currentWindow() else { return }
+    const pages = listedPages()
+    var index = 0
+    while index < pages.Len() {
+        const page = col.IntAt(pages, index)
+        index += 1
+        match cardOf(page) {
+            Some(card): window.grid.Remove(card.child)
+            None: {}
+        }
+        dropCard(page)
+        unlistPage(page)
+    }
+    setDirty(false)
+    syncWindow()
+}
+
+fn confirmDiscard($then fn() void) void {
+    const window = currentWindow() else { return }
+    const dialog = sinty.NewConfirmDialog(
+        window.Frame.Window,
+        gio.Gettext("Discard the Scanned Pages?"),
+        "user-trash-symbolic",
+        gio.Gettext("The pages have not been saved."),
+        gio.Gettext("Discard"),
+        .Destructive
+    )
+    dialog.SetSecondary(gio.Gettext("Save"), .Suggested)
+    dialog.Dialog.Window.SetModal(true)
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture($then) {
+        match response {
+            Primary: then()
+            Secondary: saveAll()
+            Cancel: {}
+        }
+    })
+    dialog.Present()
+}
+
+fn completePages() col.Vec<i32> {
+    var complete = col.NewVec<i32>()
+    listedPages().Each(fn(index i32, page i32) void capture(&complete) {
+        discard index
+        if pageFacts(page).Complete { complete.Push(page) }
+    })
+    complete
+}
+
+fn saveAll() void {
+    const pages = completePages()
+    if pages.Len() == 0 return
+    savePages(pages)
+}
+
+fn timeStamp(pattern String) String {
+    const now = gio.NewDateTimeNowLocal() else { return "" }
+    const stamp = now.Format(pattern) else { "" }
+    stamp
+}
+
+fn suffixFilter(name String, first String, second String) sit.FileFilter {
+    const filter = sit.NewFileFilter()
+    filter.SetName(name)
+    filter.AddSuffix(first)
+    if second != "" { filter.AddSuffix(second) }
+    filter
+}
+
+fn savePages(pages col.Vec<i32>) void {
+    const window = currentWindow() else { return }
+    const dialog = sit.NewFileDialog()
+    dialog.SetTitle(gio.Gettext("Save Scan"))
+    dialog.SetInitialName(formatted(gio.Gettext("Scan %s.pdf"), timeStamp("%Y-%m-%d %H-%M")))
+    match gio.GetUserSpecialDir(.Documents) {
+        Some(documents): dialog.SetInitialFolder(documents)
+        None: {}
+    }
+    const portable = suffixFilter(gio.Gettext("PDF Document"), "pdf", "")
+    dialog.SetFilters([
+        portable,
+        suffixFilter(gio.Gettext("PNG Image"), "png", ""),
+        suffixFilter(gio.Gettext("JPEG Image"), "jpg", "jpeg")
+    ])
+    dialog.SetDefaultFilter(portable)
+    pinPages(pages)
+    const chosen = col.CloneInts(pages)
+    dialog.SaveAsync(.Some(window.Frame.Window), .None, fn(source sit.FileDialog, $result sit.FileDialogResult) void capture($chosen) {
+        match source.SaveFinish($result) {
+            Ok(path): saveChosen(chosen, path)
+            Err(problem): saveProblem(problem)
+        }
+        unpinPages(chosen)
+    })
+}
+
+fn pinPages(pages col.Vec<i32>) void {
+    pages.Each(fn(index i32, page i32) void {
+        discard index
+        pinPage(page)
+    })
+}
+
+fn unpinPages(pages col.Vec<i32>) void {
+    pages.Each(fn(index i32, page i32) void {
+        discard index
+        unpinPage(page)
+    })
+}
+
+fn saveProblem(problem sit.DialogError) void {
+    match problem {
+        Dismissed: {}
+        Cancelled: showError(gio.Gettext("Could Not Save"), "")
+        Failed(message): showError(gio.Gettext("Could Not Save"), message)
+    }
+}
+
+fn saveChosen(pages col.Vec<i32>, chosen String) void {
+    const path = exportPath(chosen)
+    SavePages(pages, path, 85) else error {
+        showError(gio.Gettext("Could Not Save"), error)
+        return
+    }
+    if pages.Len() == listedPages().Len() { setDirty(false) }
+    const name = gio.PathBasename(path)
+    if FormatFromPath(path) == .Pdf && recognition.DefaultRecognizer().Available() {
+        showToast(formatted(gio.Gettext("Recognizing text in %s"), name))
+        makeSearchable(pages, path)
+        return
+    }
+    showToast(formatted(gio.Gettext("Saved %s"), name))
+}
+
+fn makeSearchable(pages col.Vec<i32>, path String) void {
+    const name = gio.PathBasename(path)
+    AddTextLayer(pages, path, fn(result Result<i32, String>) void capture($name) {
+        match result {
+            Ok(found): {
+                const template = if found > 0 {
+                    gio.Gettext("Saved %s, the text is searchable")
+                } else {
+                    gio.Gettext("Saved %s")
+                }
+                showToast(formatted(template, name))
+            }
+            Err(message): {
+                showToast(formatted(gio.Gettext("Saved %s without searchable text"), name))
+                gio.Warning("singularity-scanner", "Scanner: text layer failed: " + message)
+            }
+        }
+    })
+}
+
+fn pageText(page i32, toWrite bool) void {
+    discard recognizePixbuf(pagePixbuf(page), fn(
+        result Result<recognition.RecognizedText, recognition.RecognitionError>
+    ) void capture(toWrite) {
+        match result {
+            Ok(found): useText(gio.StrStrip(found.Text()), toWrite)
+            Err(problem): showError(gio.Gettext("Could Not Recognize Text"), problem.Message)
+        }
+    })
+}
+
+fn useText(value String, toWrite bool) void {
+    const window = currentWindow() else { return }
+    if value == "" {
+        showToast(gio.Gettext("No text found on this page"))
+        return
+    }
+    if !toWrite {
+        window.Frame.Window.GetClipboard().SetText(value)
+        showToast(gio.Gettext("Text copied"))
+        return
+    }
+    const directory = gio.BuildFilename3(gio.XdgUserCacheDir(), "singularity", "scanner-text")
+    discard gio.MkdirWithParents(directory, 448)
+    const name = formatted(gio.Gettext("Scanned Text %s.txt"), timeStamp("%Y-%m-%d %H-%M-%S"))
+    const path = gio.BuildFilename(directory, name)
+    gio.FileSetContents(path, bytes.FromText(value + "\n")) else error {
+        showError(gio.Gettext("Could Not Recognize Text"), error.Message)
+        return
+    }
+    openInWrite(window, path)
+}
+
+fn openInWrite(window ScannerWindow, path String) void {
+    const write = gio.NewDesktopAppInfo("dev.sinty.write.desktop") else {
+        const launcher = sit.NewFileLauncher(.Some(text.Copy(path)))
+        launchFile(window, launcher)
+        return
+    }
+    const display = sit.DisplayGetDefault() else { return }
+    var files = col.NewVec<String>()
+    files.Push(gio.LocalFileUri(path))
+    match write.LaunchUris(files, display.GetAppLaunchContext()) {
+        Ok: {}
+        Err(problem): { showError(gio.Gettext("Could Not Recognize Text"), problem.Message) }
+    }
+}
+
+task awaitLaunch($launching Task<Result<bool, sit.LaunchError>>) void {
+    const result = $launching.wait()
+    match result {
+        Ok(opened): { discard opened }
+        Err(problem): { discard problem }
+    }
+}
+
+fn launchFile(window ScannerWindow, launcher sit.FileLauncher) void {
+    const launching = launcher.Launch(.Some(window.Frame.Window), .None)
+    const running = spawn awaitLaunch($launching)
+    sinty.StartUiTask($running)
+}
+
+fn modeLabel(mode String) String {
+    const lower = gio.Utf8Strdown(mode)
+    if lower == "color" return gio.Gettext("Color")
+    if lower == "gray" return gio.Gettext("Grayscale")
+    if lower == "lineart" return gio.Gettext("Black and White")
+    if lower == "halftone" return gio.Gettext("Halftone")
+    text.Copy(mode)
+}
+
+fn sourceLabel(source String) String {
+    const lower = gio.Utf8Strdown(source)
+    if lower == "flatbed" return gio.Gettext("Glass")
+    if text.Contains(lower, "duplex") return gio.Gettext("Document Feeder, Both Sides")
+    if text.Contains(lower, "feeder") || text.Contains(lower, "adf") return gio.Gettext("Document Feeder")
+    text.Copy(source)
+}
+
+fn setChoices(row sinty.SelectionRow, labels texts.List, selected i32) void {
+    var items = col.NewVec<sinty.SelectionItem>()
+    var index = 0
+    while index < labels.Len() {
+        items.Push(sinty.SelectionItem {
+            Id = format.I64(i64.From(index))
+            Label = labels.At(index)
+            Subtitle = ""
+            Icon = .None
+        })
+        index += 1
+    }
+    row.SetDetailedItems(items)
+    if labels.Len() == 0 {
+        row.SetCurrentValue("")
+        return
+    }
+    const chosen = if selected >= 0 && selected < labels.Len() { selected } else { 0 }
+    row.SetCurrentValue(format.I64(i64.From(chosen)))
+}
+
+fn chosenIndex(row sinty.SelectionRow) i32 {
+    if row.CurrentValue() == "" return -1
+    row.SelectedIndex()
+}
+
+fn indexOfText(list texts.List, value String) i32 {
+    num.MaxInt(list.Find(value), 0)
+}
+
+struct settingsRows {
+    source sinty.SelectionRow
+    mode sinty.SelectionRow
+    resolution sinty.SelectionRow
+    paper sinty.SelectionRow
+}
+
+fn resolutionHint(resolution i32) String {
+    if resolution <= 150 return gio.Gettext("draft")
+    if resolution <= 300 return gio.Gettext("documents")
+    gio.Gettext("photos")
+}
+
+fn fillSettings(rows settingsRows) void {
+    const found = deviceOptions()
+    const have = hasOptions()
+    const options = found else {
+        rows.source.AsWidget().SetVisible(have)
+        rows.mode.AsWidget().SetVisible(have)
+        rows.resolution.AsWidget().SetVisible(have)
+        rows.paper.AsWidget().SetVisible(have)
+        return
+    }
+    const settings = scanSettings()
+    rows.source.AsWidget().SetVisible(options.Sources.Len() > 1)
+    rows.mode.AsWidget().SetVisible(options.Modes.Len() > 0)
+    rows.resolution.AsWidget().SetVisible(options.Resolutions.Len() > 0)
+    rows.paper.AsWidget().SetVisible(options.MaxWidth > 0.0)
+    setChoices(rows.source, labelsOf(options.Sources, fn(source String) String { sourceLabel(source) }),
+        indexOfText(options.Sources, settings.Source))
+    setChoices(rows.mode, labelsOf(options.Modes, fn(mode String) String { modeLabel(mode) }),
+        indexOfText(options.Modes, settings.Mode))
+    var qualities = texts.NewList()
+    var quality = 0
+    var index = 0
+    while index < options.Resolutions.Len() {
+        const resolution = col.IntAt(options.Resolutions, index)
+        qualities.Append(gio.StrdupPrintf(
+            gio.Gettext("%d dpi, %s"),
+            [gio.PrintfD(i64.From(resolution)), gio.PrintfS(resolutionHint(resolution))]
+        ))
+        if resolution == settings.Resolution { quality = index }
+        index += 1
+    }
+    setChoices(rows.resolution, qualities, quality)
+    const papers = AllPapers()
+    var sizes = texts.NewList()
+    var size = 0
+    papers.Each(fn(at i32, paper Paper) void capture(settings, &sizes, &size) {
+        sizes.Append(text.Copy(paper.Label))
+        if paper.Id == settings.Paper { size = at }
+    })
+    setChoices(rows.paper, sizes, size)
+}
+
+fn labelsOf(values texts.List, label fn(String) String) texts.List {
+    var labels = texts.NewList()
+    var index = 0
+    while index < values.Len() {
+        labels.Append(label(values.At(index)))
+        index += 1
+    }
+    labels
+}
+
+fn applySettings(rows settingsRows) void {
+    var settings = scanSettings()
+    match deviceOptions() {
+        Some(options): {
+            const source = chosenIndex(rows.source)
+            const mode = chosenIndex(rows.mode)
+            const quality = chosenIndex(rows.resolution)
+            const paper = chosenIndex(rows.paper)
+            const papers = AllPapers()
+            if source >= 0 && source < options.Sources.Len() { settings.Source = options.Sources.At(source) }
+            if mode >= 0 && mode < options.Modes.Len() { settings.Mode = options.Modes.At(mode) }
+            if quality >= 0 && quality < options.Resolutions.Len() {
+                settings.Resolution = col.IntAt(options.Resolutions, quality)
+            }
+            if paper >= 0 && paper < papers.Len() { settings.Paper = text.Copy(col.At(papers, paper).Id) }
+        }
+        None: {}
+    }
+    setScanSettings(settings)
+    settings.Save()
+    syncWindow()
+}
+
+fn emptyRow(title String) sinty.SelectionRow {
+    sinty.NewSelectionRow(title, texts.NewList(), "")
+}
+
+fn openSettings() void {
+    if serviceBusy() return
+    const window = currentWindow() else { return }
+    const dialog = sinty.NewConfirmDialog(
+        window.Frame.Window,
+        gio.Gettext("Scan Settings"),
+        "",
+        "",
+        gio.Gettext("Done"),
+        .Suggested
+    )
+    dialog.Dialog.Window.SetModal(true)
+    dialog.Dialog.Window.SetDefaultSize(440, 0)
+    const group = sinty.NewPreferencesGroup("")
+    var names = texts.NewList()
+    var labels = texts.NewList()
+    serviceDevices().Each(fn(index i32, device DeviceInfo) void capture(&names, &labels) {
+        discard index
+        names.Append(text.Copy(device.Name))
+        labels.Append(device.Label())
+    })
+    const scannerRow = emptyRow(gio.Gettext("Scanner"))
+    setChoices(scannerRow, labels, indexOfText(names, scanSettings().Device))
+    group.AddRow(scannerRow.AsWidget())
+    const rows = settingsRows {
+        source = emptyRow(gio.Gettext("Paper From"))
+        mode = emptyRow(gio.Gettext("Colors"))
+        resolution = emptyRow(gio.Gettext("Quality"))
+        paper = emptyRow(gio.Gettext("Paper Size"))
+    }
+    group.AddRow(rows.source.AsWidget())
+    group.AddRow(rows.mode.AsWidget())
+    group.AddRow(rows.resolution.AsWidget())
+    group.AddRow(rows.paper.AsWidget())
+    dialog.CustomArea().Append(group.AsWidget())
+    fillSettings(rows)
+    scannerRow.OnSelected(fn(value String) void capture(scannerRow, $names, rows) {
+        discard value
+        chooseScanner(names, chosenIndex(scannerRow), rows)
+    })
+    dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(rows) {
+        discard response
+        applySettings(rows)
+    })
+    dialog.Present()
+}
+
+fn chooseScanner(names texts.List, index i32, rows settingsRows) void {
+    if index < 0 || index >= names.Len() return
+    const name = names.At(index)
+    if name == scanSettings().Device return
+    scanner.Edit(fn(&state windowState) void capture(name) { state.settings.Device = text.Copy(name) })
+    loadOptions(later(fn() void capture(rows) {
+        if rows.source.AsWidget().IsAlive() { fillSettings(rows) }
+        syncWindow()
+    }))
+}
+
+fn showError(title String, message String) void {
+    const window = currentWindow() else { return }
+    sinty.NewMessageDialog(window.Frame.Window, title, "dialog-error-symbolic", message, "").Present()
+}
+
+fn showToast(message String) void {
+    const window = currentWindow() else { return }
+    const toast = window.toast
+    toast.SetLabel(message)
+    toast.SetVisible(true)
+    const before = scanner.With(fn(state windowState) u32 { state.toastTimer })
+    if before != 0 { discard sit.RemoveSource(before) }
+    const timer = sit.AddTimeout(0, 2500, fn() bool capture(toast) {
+        scanner.Edit(fn(&state windowState) void { state.toastTimer = 0 })
+        if toast.IsAlive() { toast.SetVisible(false) }
+        false
+    })
+    scanner.Edit(fn(&state windowState) void capture(timer) { state.toastTimer = timer })
+}

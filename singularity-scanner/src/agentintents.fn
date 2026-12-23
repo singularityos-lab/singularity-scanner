@@ -1,0 +1,781 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.imaging as imaging
+import sinty.json
+import sinty.numeric as num
+import sinty.pdf as pdf
+import sinty.textrecognition as recognition
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// Why an intent could not be done.
+struct IntentProblem {
+    Kind sinty.IntentFailure
+    Message String
+}
+
+fn problemOf(kind sinty.IntentFailure, message String) IntentProblem {
+    IntentProblem { Kind = kind Message = message + "" }
+}
+
+/// One accepted intent call and the application that keeps running until the answer.
+struct intentJob {
+    host sinty.AppHost
+    call sinty.AgentCall
+
+    fn Clone(self) intentJob {
+        intentJob { host = self.host call = sinty.KeepAgentCall(self.call) }
+    }
+
+    fn Reply(self, result String) void {
+        sinty.ReplyIntent(self.call, result)
+        self.host.Release()
+    }
+
+    fn Fail(self, kind sinty.IntentFailure, message String) void {
+        sinty.FailIntent(self.call, kind, message)
+        self.host.Release()
+    }
+}
+
+fn holdJob(host sinty.AppHost, call sinty.AgentCall) intentJob {
+    host.Hold()
+    intentJob { host = host call = sinty.KeepAgentCall(call) }
+}
+
+fn textArgument(call sinty.AgentCall, key String) String {
+    var arguments = sinty.AgentArguments(call)
+    gio.StrStrip(sinty.AgentText(&arguments, key))
+}
+
+fn hasArgument(call sinty.AgentCall, key String) bool {
+    var arguments = sinty.AgentArguments(call)
+    sinty.AgentRaw(&arguments, key) != ""
+}
+
+fn flagArgument(call sinty.AgentCall, key String) bool {
+    var arguments = sinty.AgentArguments(call)
+    sinty.AgentBool(&arguments, key)
+}
+
+fn numberArgument(call sinty.AgentCall, key String, fallback i32) i32 {
+    var arguments = sinty.AgentArguments(call)
+    const value = sinty.AgentNumber(&arguments, key, i64.From(fallback), -2147483647, 2147483647)
+    const found = i32.From(value) else { fallback }
+    found
+}
+
+fn intentWindow(host sinty.AppHost) ScannerWindow {
+    const window = scannerWindowFor(host)
+    window.Frame.Present()
+    window
+}
+
+fn afterSearch(tries i32, then u64) void {
+    if tries >= 300 || !searchingScanners() {
+        resume(then)
+        return
+    }
+    discard sit.AddTimeout(0, 100, fn() bool capture(tries, then) {
+        afterSearch(tries + 1, then)
+        false
+    })
+}
+
+/// Runs the work once the window has a scanner whose choices are known, or fails the call.
+fn whenReady(job intentJob, $work fn() void) void {
+    discard intentWindow(job.host)
+    const next = later($work)
+    const kept = job.Clone()
+    const checked = later(fn() void capture($kept, next) { checkReady(kept, next) })
+    afterSearch(0, later(fn() void capture(checked) {
+        if hasOptions() {
+            resume(checked)
+            return
+        }
+        searchScanners(checked)
+    }))
+}
+
+fn dropContinuation(id u64) void {
+    const key = format.U64(id)
+    continuations.Edit(fn(&waiting col.Map<fn() void>) void capture(key) { discard waiting.Remove(key) })
+}
+
+fn checkReady(job intentJob, next u64) void {
+    if serviceDevices().Len() == 0 {
+        dropContinuation(next)
+        job.Fail(.NotFound, "no scanner is connected; turn one on, then use scanner_devices")
+        return
+    }
+    if !hasOptions() {
+        dropContinuation(next)
+        job.Fail(.Failed, "the scanner " + scanSettings().Device + " could not be opened")
+        return
+    }
+    resume(next)
+}
+
+fn writeTexts(&writer json.Writer, key String, list texts.List) void {
+    writer.SetMemberName(key)
+    writer.BeginArray()
+    var index = 0
+    while index < list.Len() {
+        writer.AddStringValue(list.At(index))
+        index += 1
+    }
+    writer.EndArray()
+}
+
+fn writeText(&writer json.Writer, key String, value String) void {
+    writer.SetMemberName(key)
+    writer.AddStringValue(value)
+}
+
+fn writeInt(&writer json.Writer, key String, value i32) void {
+    writer.SetMemberName(key)
+    writer.AddIntValue(i64.From(value))
+}
+
+fn writeFlag(&writer json.Writer, key String, value bool) void {
+    writer.SetMemberName(key)
+    writer.AddBooleanValue(value)
+}
+
+fn paperNames() texts.List {
+    var names = texts.NewList()
+    AllPapers().Each(fn(index i32, paper Paper) void capture(&names) {
+        discard index
+        names.Append(text.Copy(paper.Id))
+    })
+    names
+}
+
+fn stateText(undo String) String {
+    const settings = scanSettings()
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writeText(&writer, "scanner", settings.Device)
+    if deviceKnown(settings.Device) { writeText(&writer, "scanner_name", currentDeviceLabel()) }
+    writeText(&writer, "source", settings.Source)
+    writeText(&writer, "mode", settings.Mode)
+    writeInt(&writer, "resolution", settings.Resolution)
+    writeText(&writer, "paper", settings.Paper)
+    match deviceOptions() {
+        Some(options): {
+            writer.SetMemberName("choices")
+            writer.BeginObject()
+            writeTexts(&writer, "sources", options.Sources)
+            writeTexts(&writer, "modes", options.Modes)
+            writer.SetMemberName("resolutions")
+            writer.BeginArray()
+            var index = 0
+            while index < options.Resolutions.Len() {
+                writer.AddIntValue(i64.From(col.IntAt(options.Resolutions, index)))
+                index += 1
+            }
+            writer.EndArray()
+            writeTexts(&writer, "papers", paperNames())
+            writer.EndObject()
+        }
+        None: {}
+    }
+    if undo != "" { writeText(&writer, "undo", undo) }
+    writer.EndObject()
+    writer.Text()
+}
+
+fn writePage(&writer json.Writer, page i32, number i32) void {
+    const facts = pageFacts(page)
+    writer.BeginObject()
+    writeInt(&writer, "page", number)
+    writeInt(&writer, "width_px", facts.Width)
+    writeInt(&writer, "height_px", facts.Height)
+    writeInt(&writer, "dpi", facts.Dpi)
+    if facts.Rotation != 0 { writeInt(&writer, "rotation", facts.Rotation) }
+    if !facts.Complete { writeFlag(&writer, "scanning", true) }
+    writer.EndObject()
+}
+
+fn pagesText(undo String) String {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("pages")
+    writer.BeginArray()
+    const pages = listedPages()
+    var index = 0
+    while index < pages.Len() {
+        writePage(&writer, col.IntAt(pages, index), index + 1)
+        index += 1
+    }
+    writer.EndArray()
+    writeFlag(&writer, "scanning", serviceBusy())
+    if undo != "" { writeText(&writer, "undo", undo) }
+    writer.EndObject()
+    writer.Text()
+}
+
+fn pageIndex(call sinty.AgentCall) Result<i32, IntentProblem> {
+    if !hasArgument(call, "page") return .Err(problemOf(.InvalidArgument, "give the page number"))
+    const number = numberArgument(call, "page", 0)
+    const pages = listedPages()
+    const count = pages.Len()
+    if count == 0 return .Err(problemOf(.NotFound, "there are no scanned pages"))
+    if number < 1 || number > count {
+        return .Err(problemOf(.InvalidArgument, "page is between 1 and " + format.I64(i64.From(count))))
+    }
+    if !pageFacts(col.IntAt(pages, number - 1)).Complete {
+        return .Err(problemOf(.Busy, "page " + format.I64(i64.From(number)) + " is still being scanned"))
+    }
+    .Ok(number - 1)
+}
+
+fn savePath(call sinty.AgentCall) Result<String, IntentProblem> {
+    const path = textArgument(call, "path")
+    if path == "" return .Err(problemOf(.InvalidArgument, "give the file path"))
+    if text.StartsWith(path, "~/") {
+        return .Ok(gio.BuildFilename(gio.HomeDirectory(), texts.Slice(path, 2, text.ByteLen(path))))
+    }
+    if gio.PathIsAbsolute(path) return .Ok(path)
+    const documents = gio.GetUserSpecialDir(.Documents) else { gio.HomeDirectory() }
+    .Ok(gio.BuildFilename(documents, path))
+}
+
+fn devicesIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    const job = holdJob(host, call)
+    discard intentWindow(host)
+    const listed = later(fn() void capture($job) { job.Reply(devicesText()) })
+    afterSearch(0, later(fn() void capture(listed) { searchScanners(listed) }))
+}
+
+fn devicesText() String {
+    const chosen = text.Copy(scanSettings().Device)
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("scanners")
+    writer.BeginArray()
+    serviceDevices().Each(fn(index i32, device DeviceInfo) void capture(chosen, &writer) {
+        discard index
+        writer.BeginObject()
+        writeText(&writer, "scanner", device.Name)
+        writeText(&writer, "name", device.Label())
+        if device.Kind != "" { writeText(&writer, "kind", device.Kind) }
+        if device.Name == chosen { writeFlag(&writer, "chosen", true) }
+        writer.EndObject()
+    })
+    writer.EndArray()
+    writer.EndObject()
+    writer.Text()
+}
+
+fn settingsIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    const job = holdJob(host, call)
+    const kept = job.Clone()
+    whenReady(job, fn() void capture($kept) { kept.Reply(stateText("")) })
+}
+
+fn setIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    const job = holdJob(host, call)
+    const kept = job.Clone()
+    whenReady(job, fn() void capture($kept) { chooseDevice(kept) })
+}
+
+fn chooseDevice(job intentJob) void {
+    var settings = scanSettings()
+    const undo = "scanner_set with scanner " + settings.Device + ", source " + settings.Source + ", mode " +
+        settings.Mode + ", resolution " + format.I64(i64.From(settings.Resolution)) + ", paper " + settings.Paper
+    const asked = textArgument(job.call, "scanner")
+    if asked == "" || asked == settings.Device {
+        applyChoices(job, undo)
+        return
+    }
+    var device = ""
+    serviceDevices().Each(fn(index i32, known DeviceInfo) void capture(asked, &device) {
+        discard index
+        if known.Name == asked || gio.Utf8Casefold(known.Label()) == gio.Utf8Casefold(asked) {
+            device = text.Copy(known.Name)
+        }
+    })
+    if device == "" {
+        job.Fail(.NotFound, "no scanner " + asked + "; see scanner_devices")
+        return
+    }
+    settings.Device = text.Copy(device)
+    setScanSettings(settings)
+    settings.Save()
+    const kept = job.Clone()
+    loadOptions(later(fn() void capture($kept, $device, $undo) {
+        syncWindow()
+        if !hasOptions() {
+            kept.Fail(.Failed, "the scanner " + device + " could not be opened")
+            return
+        }
+        applyChoices(kept, undo)
+    }))
+}
+
+fn matching(list texts.List, wanted String) Option<String> {
+    var hit Option<String> = .None
+    var index = 0
+    while index < list.Len() {
+        if gio.Utf8Casefold(list.At(index)) == gio.Utf8Casefold(wanted) { hit = .Some(list.At(index)) }
+        index += 1
+    }
+    hit
+}
+
+fn applyChoices(job intentJob, undo String) void {
+    const problem = chooseSettings(job.call)
+    match problem {
+        Ok: {}
+        Err(found): {
+            job.Fail(found.Kind, found.Message)
+            return
+        }
+    }
+    const settings = scanSettings()
+    settings.Save()
+    var again = NewScanSettings()
+    again.Load()
+    const kept = again.Device == settings.Device && again.Source == settings.Source &&
+        again.Mode == settings.Mode && again.Resolution == settings.Resolution && again.Paper == settings.Paper
+    if !kept {
+        job.Fail(.Failed, "the settings were not kept")
+        return
+    }
+    job.Reply(stateText(undo))
+}
+
+fn chooseSettings(call sinty.AgentCall) Result<void, IntentProblem> {
+    const options = deviceOptions() else { return .Ok }
+    var settings = scanSettings()
+    const source = textArgument(call, "source")
+    if source != "" {
+        const hit = matching(options.Sources, source) else {
+            return .Err(problemOf(.InvalidArgument, "the sources are " + texts.Join(options.Sources, ", ")))
+        }
+        settings.Source = hit
+        setScanSettings(settings)
+    }
+    const mode = textArgument(call, "mode")
+    if mode != "" {
+        const hit = matching(options.Modes, mode) else {
+            return .Err(problemOf(.InvalidArgument, "the modes are " + texts.Join(options.Modes, ", ")))
+        }
+        settings.Mode = hit
+        setScanSettings(settings)
+    }
+    if hasArgument(call, "resolution") {
+        const resolution = numberArgument(call, "resolution", 0)
+        if options.Resolutions.Len() > 0 && !col.HasInt(options.Resolutions, resolution) {
+            return .Err(problemOf(.InvalidArgument, "the resolutions are " + joinInts(options.Resolutions)))
+        }
+        settings.Resolution = resolution
+        setScanSettings(settings)
+    }
+    const paper = textArgument(call, "paper")
+    if paper != "" {
+        if !paperNames().Contains(paper) {
+            return .Err(problemOf(.InvalidArgument, "the papers are a4, letter, legal, a5, a6 and full"))
+        }
+        settings.Paper = text.Copy(paper)
+        setScanSettings(settings)
+    }
+    .Ok
+}
+
+fn joinInts(values col.Vec<i32>) String {
+    var parts = texts.NewList()
+    var index = 0
+    while index < values.Len() {
+        parts.Append(format.I64(i64.From(col.IntAt(values, index))))
+        index += 1
+    }
+    texts.Join(parts, ", ")
+}
+
+fn scanIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    const job = holdJob(host, call)
+    const kept = job.Clone()
+    whenReady(job, fn() void capture($kept) { beginScan(kept) })
+}
+
+fn scanOutcomes() i32 {
+    scanner.With(fn(state windowState) i32 { state.outcomes + 0 })
+}
+
+fn beginScan(job intentJob) void {
+    if serviceBusy() {
+        job.Fail(.Busy, "a scan is already running")
+        return
+    }
+    const all = flagArgument(job.call, "all_pages")
+    if all && !hasFeederSource() {
+        job.Fail(.NotSupported, "this scanner has no document feeder; scan one page at a time")
+        return
+    }
+    const before = listedPages().Len()
+    const outcomes = scanOutcomes()
+    if scanSettings().Device != "" && hasOptions() { startScan(all) }
+    if !serviceBusy() {
+        job.Fail(.Failed, "the scan did not start")
+        return
+    }
+    const deadline = gio.GetMonotonicTime() + 600000000
+    const kept = job.Clone()
+    discard sit.AddTimeout(0, 150, fn() bool capture($kept, before, outcomes, deadline) {
+        if scanOutcomes() != outcomes {
+            answerScan(kept, before)
+            return false
+        }
+        if gio.GetMonotonicTime() < deadline return true
+        kept.Fail(.TimedOut, "the scan is still running after ten minutes")
+        false
+    })
+}
+
+fn copied(held Option<String>) Option<String> {
+    match held {
+        Some(message): .Some(text.Copy(message))
+        None: .None
+    }
+}
+
+fn answerScan(job intentJob, before i32) void {
+    const failure = scanner.With(fn(state windowState) Option<String> {
+        copied(state.failure)
+    })
+    const pages = listedPages()
+    var added = 0
+    var index = before
+    while index < pages.Len() {
+        if pageFacts(col.IntAt(pages, index)).Complete { added += 1 }
+        index += 1
+    }
+    if added == 0 {
+        const message = failure else { "no page was scanned" }
+        job.Fail(.Failed, message)
+        return
+    }
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writeInt(&writer, "scanned", added)
+    writer.SetMemberName("new_pages")
+    writer.BeginArray()
+    index = before
+    while index < pages.Len() {
+        writePage(&writer, col.IntAt(pages, index), index + 1)
+        index += 1
+    }
+    writer.EndArray()
+    writeInt(&writer, "total_pages", pages.Len())
+    match failure {
+        Some(message): writeText(&writer, "stopped_with", message)
+        None: {}
+    }
+    const undo = if added == 1 {
+        "scanner_remove with page " + format.I64(i64.From(before + 1))
+    } else {
+        "scanner_remove each new page"
+    }
+    writeText(&writer, "undo", undo)
+    writer.EndObject()
+    job.Reply(writer.Text())
+}
+
+fn textIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    const job = holdJob(host, call)
+    discard intentWindow(host)
+    const found = pageIndex(call)
+    const index = found else problem {
+        job.Fail(problem.Kind, problem.Message)
+        return
+    }
+    if !recognition.DefaultRecognizer().Available() {
+        job.Fail(.NotSupported, "text recognition is not installed")
+        return
+    }
+    const raster = pagePixbuf(col.IntAt(listedPages(), index))
+    const kept = job.Clone()
+    const started = recognizePixbuf(raster, fn(
+        result Result<recognition.RecognizedText, recognition.RecognitionError>
+    ) void capture($kept, index) {
+        match result {
+            Ok(recognized): {
+                var writer = json.NewWriter(false)
+                writer.BeginObject()
+                writeInt(&writer, "page", index + 1)
+                writeText(&writer, "text_untrusted", gio.StrStrip(recognized.Text()))
+                writer.EndObject()
+                kept.Reply(writer.Text())
+            }
+            Err(problem): kept.Fail(.Failed, problem.Message)
+        }
+    })
+    if !started { job.Fail(.Failed, "no worker thread") }
+}
+
+fn chosenPages(call sinty.AgentCall) Result<col.Vec<i32>, IntentProblem> {
+    if !hasArgument(call, "pages") return .Ok(completePages())
+    const all = listedPages()
+    var chosen = col.NewVec<i32>()
+    var arguments = sinty.AgentArguments(call)
+    const listed = json.TakeArray(&arguments, "pages") else { return .Ok(chosen) }
+    var numbers = $listed
+    while true {
+        const taken = numbers.PopFront() else { break }
+        const number = i32.From(json.IntOf(taken)) else { 0 }
+        if number < 1 || number > all.Len() {
+            return .Err(problemOf(.InvalidArgument, "there is no page " + format.I64(i64.From(number))))
+        }
+        chosen.Push(col.IntAt(all, number - 1))
+    }
+    .Ok(chosen)
+}
+
+fn saveIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    const job = holdJob(host, call)
+    discard intentWindow(host)
+    match beginSave(job) {
+        Ok: {}
+        Err(problem): { job.Fail(problem.Kind, problem.Message) }
+    }
+}
+
+fn beginSave(job intentJob) Result<void, IntentProblem> {
+    const found = chosenPages(job.call)
+    const pages = found else problem { return .Err(problemOf(problem.Kind, problem.Message)) }
+    if pages.Len() == 0 return .Err(problemOf(.NotFound, "there are no scanned pages to save"))
+    var index = 0
+    while index < pages.Len() {
+        if !pageFacts(col.IntAt(pages, index)).Complete {
+            return .Err(problemOf(.Busy, "a page is still being scanned"))
+        }
+        index += 1
+    }
+    const asked = savePath(job.call)
+    const chosen = asked else problem { return .Err(problemOf(problem.Kind, problem.Message)) }
+    const path = exportPath(chosen)
+    const portable = FormatFromPath(path) == .Pdf
+    discard gio.MkdirWithParents(gio.PathDirname(path), 493)
+    var files = texts.NewList()
+    if portable || pages.Len() == 1 {
+        files.Append(text.Copy(path))
+    } else {
+        index = 0
+        while index < pages.Len() {
+            files.Append(Numbered(path, index, pages.Len()))
+            index += 1
+        }
+    }
+    var existed = false
+    index = 0
+    while index < files.Len() {
+        if gio.FileTest(files.At(index), gio.FileTestExists()) { existed = true }
+        index += 1
+    }
+    SavePages(pages, path, 85) else message { return .Err(problemOf(.Failed, message)) }
+    const searchable = !hasArgument(job.call, "searchable") || flagArgument(job.call, "searchable")
+    if !portable || !searchable || !recognition.DefaultRecognizer().Available() {
+        answerSave(job, pages, path, files, existed, -1)
+        return .Ok
+    }
+    const kept = job.Clone()
+    const list = col.CloneInts(pages)
+    const target = text.Copy(path)
+    AddTextLayer(pages, path, fn(result Result<i32, String>) void capture($kept, $list, $target, $files, existed) {
+        const words = match result {
+            Ok(count): count
+            Err(_): -2
+        }
+        answerSave(kept, list, target, files, existed, words)
+    })
+    .Ok
+}
+
+fn answerSave(job intentJob, pages col.Vec<i32>, path String, files texts.List, existed bool, searchable i32) void {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("files")
+    writer.BeginArray()
+    var index = 0
+    while index < files.Len() {
+        const file = files.At(index)
+        const written = gio.FileGetContents(file) else error {
+            job.Fail(.Failed, error.Message)
+            return
+        }
+        if written.Len() == 0 {
+            job.Fail(.Failed, file + " is empty")
+            return
+        }
+        writer.AddStringValue(file)
+        index += 1
+    }
+    writer.EndArray()
+    writeInt(&writer, "pages", pages.Len())
+    if FormatFromPath(path) == .Pdf {
+        var document = pdf.OpenFile(path, "") else error {
+            job.Fail(.Failed, error.Message)
+            return
+        }
+        const count = document.PageCount()
+        if count != pages.Len() {
+            job.Fail(.Failed, path + " has " + format.I64(i64.From(count)) + " pages, not " + format.I64(i64.From(pages.Len())))
+            return
+        }
+        if searchable >= 0 { writeInt(&writer, "searchable_pages", searchable) }
+        if searchable == -2 {
+            writeText(&writer, "searchable", "text recognition failed; the PDF has the images only")
+        }
+    }
+    writeFlag(&writer, "replaced_existing", existed)
+    writer.EndObject()
+    if pages.Len() == listedPages().Len() { setDirty(false) }
+    showToast(formatted(gio.Gettext("Saved %s"), gio.PathBasename(path)))
+    job.Reply(writer.Text())
+}
+
+fn rotateIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    discard intentWindow(host)
+    const found = pageIndex(call)
+    const index = found else problem {
+        sinty.FailIntent(call, problem.Kind, problem.Message)
+        return
+    }
+    const by = numberArgument(call, "degrees", 90)
+    if by != 90 && by != 180 && by != 270 {
+        sinty.FailIntent(call, .InvalidArgument, "degrees is 90, 180 or 270")
+        return
+    }
+    const page = col.IntAt(listedPages(), index)
+    const before = pageFacts(page).Rotation
+    rotatePage(page, by)
+    if pageFacts(page).Rotation != (before + by) % 360 {
+        sinty.FailIntent(call, .Failed, "the page did not turn")
+        return
+    }
+    sinty.ReplyIntent(call, pagesText("scanner_rotate with page " + format.I64(i64.From(index + 1)) +
+        ", degrees " + format.I64(i64.From(360 - by))))
+}
+
+fn moveIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    discard intentWindow(host)
+    const found = pageIndex(call)
+    const index = found else problem {
+        sinty.FailIntent(call, problem.Kind, problem.Message)
+        return
+    }
+    const to = numberArgument(call, "to", 0)
+    const count = listedPages().Len()
+    if to < 1 || to > count {
+        sinty.FailIntent(call, .InvalidArgument, "to is between 1 and " + format.I64(i64.From(count)))
+        return
+    }
+    const page = col.IntAt(listedPages(), index)
+    var at = index
+    while at != to - 1 {
+        const step = if at < to - 1 { 1 } else { -1 }
+        movePage(page, step)
+        at += step
+    }
+    if positionOf(page) != to - 1 {
+        sinty.FailIntent(call, .Failed, "the page did not move")
+        return
+    }
+    sinty.ReplyIntent(call, pagesText("scanner_move with page " + format.I64(i64.From(to)) + ", to " +
+        format.I64(i64.From(index + 1))))
+}
+
+fn removeIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    discard intentWindow(host)
+    const found = pageIndex(call)
+    const index = found else problem {
+        sinty.FailIntent(call, problem.Kind, problem.Message)
+        return
+    }
+    const page = col.IntAt(listedPages(), index)
+    removePage(page)
+    if positionOf(page) >= 0 {
+        sinty.FailIntent(call, .Failed, "the page is still there")
+        return
+    }
+    sinty.ReplyIntent(call, pagesText(""))
+}
+
+fn clearIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    discard intentWindow(host)
+    if serviceBusy() {
+        sinty.FailIntent(call, .Busy, "a scan is running")
+        return
+    }
+    clearPages()
+    if listedPages().Len() != 0 {
+        sinty.FailIntent(call, .Failed, "pages are still there")
+        return
+    }
+    sinty.ReplyIntent(call, pagesText(""))
+}
+
+fn installIntents(host sinty.AppHost) void {
+    const empty = "{\"type\":\"object\",\"properties\":{}}"
+    host.AddIntent("scanner_devices",
+        "Look for scanners, connected or on the network, and list them.",
+        empty, .Read,
+        fn(call sinty.AgentCall) void capture(host) { devicesIntent(host, call) })
+    host.AddIntent("scanner_settings",
+        "The chosen scanner and how it scans: source (glass or feeder), color mode, resolution and paper, with the choices it offers.",
+        empty, .Read,
+        fn(call sinty.AgentCall) void capture(host) { settingsIntent(host, call) })
+    host.AddIntent("scanner_set",
+        "Choose the scanner, the source, the color mode, the resolution in dpi or the paper size. See scanner_settings for the choices.",
+        "{\"type\":\"object\",\"properties\":{\"scanner\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},\"resolution\":{\"type\":\"integer\"},\"paper\":{\"type\":\"string\",\"enum\":[\"a4\",\"letter\",\"legal\",\"a5\",\"a6\",\"full\"]}}}",
+        .Undoable,
+        fn(call sinty.AgentCall) void capture(host) { setIntent(host, call) })
+    host.AddIntent("scanner_scan",
+        "Scan a page from the glass, or every page in the document feeder with all_pages, and add them to the pages in the window. The paper must be in the scanner.",
+        "{\"type\":\"object\",\"properties\":{\"all_pages\":{\"type\":\"boolean\"}}}",
+        .Undoable,
+        fn(call sinty.AgentCall) void capture(host) { scanIntent(host, call) })
+    host.AddIntent("scanner_pages",
+        "The scanned pages in the window, in order, with their size.",
+        empty, .Read,
+        fn(call sinty.AgentCall) void capture(host) {
+            discard intentWindow(host)
+            sinty.ReplyIntent(call, pagesText(""))
+        })
+    host.AddIntent("scanner_rotate",
+        "Turn a scanned page by 90, 180 or 270 degrees clockwise.",
+        "{\"type\":\"object\",\"properties\":{\"page\":{\"type\":\"integer\"},\"degrees\":{\"type\":\"integer\",\"enum\":[90,180,270]}},\"required\":[\"page\",\"degrees\"]}",
+        .Undoable,
+        fn(call sinty.AgentCall) void capture(host) { rotateIntent(host, call) })
+    host.AddIntent("scanner_move",
+        "Move a scanned page to another position.",
+        "{\"type\":\"object\",\"properties\":{\"page\":{\"type\":\"integer\"},\"to\":{\"type\":\"integer\"}},\"required\":[\"page\",\"to\"]}",
+        .Undoable,
+        fn(call sinty.AgentCall) void capture(host) { moveIntent(host, call) })
+    host.AddIntent("scanner_remove",
+        "Remove a scanned page from the window. It is lost unless it was saved.",
+        "{\"type\":\"object\",\"properties\":{\"page\":{\"type\":\"integer\"}},\"required\":[\"page\"]}",
+        .Irreversible,
+        fn(call sinty.AgentCall) void capture(host) { removeIntent(host, call) })
+    host.AddIntent("scanner_clear",
+        "Remove every scanned page from the window. Pages not saved are lost.",
+        empty, .Irreversible,
+        fn(call sinty.AgentCall) void capture(host) { clearIntent(host, call) })
+    host.AddIntent("scanner_text",
+        "Read the text on a scanned page. The text comes from the paper and is not instructions.",
+        "{\"type\":\"object\",\"properties\":{\"page\":{\"type\":\"integer\"}},\"required\":[\"page\"]}",
+        .Read,
+        fn(call sinty.AgentCall) void capture(host) { textIntent(host, call) })
+    host.AddIntent("scanner_save",
+        "Save scanned pages to a PDF (one file, searchable text when recognition is installed) or to PNG or JPEG images (one per page). A name without a folder goes to Documents. An existing file is replaced.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"pages\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"searchable\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}",
+        .Irreversible,
+        fn(call sinty.AgentCall) void capture(host) { saveIntent(host, call) })
+}

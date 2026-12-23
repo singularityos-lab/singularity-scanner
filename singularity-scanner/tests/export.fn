@@ -1,0 +1,163 @@
+package main
+
+import sinty.collections as col
+import sinty.numeric as num
+import sinty.pdf as pdf
+import sinty.textrecognition as recognition
+import sit
+import sit.gio as gio
+import std.bytes
+import std.text
+
+fn shadedPage(width i32, height i32, dpi i32, shade i32) i32 {
+    const id = NewScanPage(width, height, dpi)
+    discard editPage(id, fn(&page ScanPage) void capture(shade) {
+        page.Pixels = num.NewOctets(0)
+        page.Pixels.Push(shade)
+        while page.Pixels.Len() < page.Width * page.Height * 3 {
+            const missing = page.Width * page.Height * 3 - page.Pixels.Len()
+            const part = page.Pixels.Slice(0, num.MinInt(missing, page.Pixels.Len()))
+            page.Pixels.AppendRange(part, 0, part.Len())
+        }
+        page.Complete = true
+        page.Listed = true
+    })
+    id
+}
+
+fn turnPage(id i32, rotation i32) void {
+    discard editPage(id, fn(&page ScanPage) void capture(rotation) { page.Rotation = rotation })
+}
+
+fn containsText(data num.Octets, wanted String) bool {
+    const raw = bytes.FromText(wanted)
+    const needle = num.OctetsOf(raw) else { return false }
+    var at = 0
+    while at + needle.Len() <= data.Len() {
+        var same = 0
+        while same < needle.Len() && data.At(at + same) == needle.At(same) { same += 1 }
+        if same == needle.Len() return true
+        at += 1
+    }
+    false
+}
+
+fn testFile(name String) String {
+    const directory = gio.BuildFilename(gio.GetTmpDir(), "scan-" + gio.UuidStringRandom())
+    discard gio.MkdirWithParents(directory, 448)
+    gio.BuildFilename(directory, name)
+}
+
+fn dropTestFile(path String) void {
+    discard gio.Unlink(path)
+    discard gio.Rmdir(gio.PathDirname(path))
+}
+
+test "/export/numbered" {
+    expect(text.Equal(Numbered("/a/scan.png", 0, 1), "/a/scan.png"))
+    expect(text.Equal(Numbered("/a/scan.png", 1, 3), "/a/scan-2.png"))
+    expect(text.Equal(Numbered("/a.b/scan", 0, 2), "/a.b/scan-1"))
+}
+
+test "/export/format" {
+    expect(FormatFromPath("x.PDF") == .Pdf)
+    expect(FormatFromPath("x.jpeg") == .Jpeg)
+    expect(FormatFromPath("x.png") == .Png)
+}
+
+test "/export/rotation" {
+    const page = shadedPage(30, 50, 100, 128)
+    turnPage(page, 90)
+    const raster = pagePixbuf(page)
+    expect(raster.Width == 50)
+    expect(raster.Height == 30)
+}
+
+test "/export/pdf" {
+    const path = testFile("out.pdf")
+    var pages = col.NewVec<i32>()
+    pages.Push(shadedPage(850, 1100, 100, 200))
+    const landscape = shadedPage(850, 1100, 100, 60)
+    turnPage(landscape, 90)
+    pages.Push(landscape)
+    SavePages(pages, path, 85) else error { panic(error) }
+    const raw = gio.FileGetContents(path) else error { panic(error.Message) }
+    const data = num.OctetsOf(raw) else { panic("no bytes") }
+    expect(data.Len() < 200000)
+    expect(data.At(0) == 37)
+    expect(data.At(1) == 80)
+    expect(containsText(data, "/DCTDecode"))
+    var document = pdf.OpenFile(path, "") else error { panic(error.Message) }
+    expect(document.PageCount() == 2)
+    const box = document.PageBox(1, "MediaBox")
+    expect(box.At(2) == 792.0)
+    expect(box.At(3) == 612.0)
+    dropTestFile(path)
+}
+
+test "/export/searchable" {
+    if !recognition.DefaultRecognizer().Available() return
+    const path = testFile("text.pdf")
+    var pages = col.NewVec<i32>()
+    pages.Push(shadedPage(850, 1100, 100, 230))
+    SavePages(pages, path, 85) else error { panic(error) }
+    var finished = false
+    AddTextLayer(pages, path, fn(result Result<i32, String>) void {
+        discard result
+        textLayerDone.Edit(fn(&done bool) void { done = true })
+    })
+    while !finished {
+        discard sit.Iterate(true)
+        finished = textLayerDone.With(fn(done bool) bool { done })
+    }
+    dropTestFile(path)
+}
+
+@threadlocal
+var textLayerDone bool = false
+
+test "/scan/rgb-line" {
+    const params = FrameParams {
+        Format = frameRgb() LastFrame = true BytesPerLine = 4 PixelsPerLine = 2 Lines = 1 Depth = 8
+    }
+    var line = num.NewOctets(0)
+    line.Push(1)
+    line.Push(2)
+    line.Push(3)
+    line.Push(4)
+    var out = num.NewOctets(0)
+    convertLine(line, 0, params, -1, 2, &out)
+    expect(out.Len() == 6)
+    expect(out.At(3) == 4)
+    expect(out.At(5) == 255)
+}
+
+test "/scan/line-art" {
+    const params = FrameParams {
+        Format = 0 LastFrame = true BytesPerLine = 1 PixelsPerLine = 2 Lines = 1 Depth = 1
+    }
+    var line = num.NewOctets(0)
+    line.Push(128)
+    var out = num.NewOctets(0)
+    convertLine(line, 0, params, -1, 2, &out)
+    expect(out.At(0) == 0)
+    expect(out.At(3) == 255)
+}
+
+test "/scan/planes" {
+    const page = NewScanPage(2, 1, 100)
+    discard editPage(page, fn(&held ScanPage) void {
+        var red = num.NewOctets(0)
+        red.Push(10)
+        red.Push(20)
+        held.PutRows(0, 0, red)
+        expect(held.Pixels.At(0) == 10)
+        expect(held.Pixels.At(1) == 255)
+        expect(held.Pixels.At(3) == 20)
+        held.PutRows(1, 0, red)
+        expect(held.Height == 65)
+        held.CropRows(2)
+        expect(held.Height == 2)
+        expect(held.Pixels.Len() == 12)
+    })
+}

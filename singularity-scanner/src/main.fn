@@ -1,0 +1,16 @@
+package main
+
+import sinty
+import sinty.i18n
+
+fn main(args [String]) i32 {
+    i18n.SetLocale("singularity-scanner", i18n.ProgramLocaleDirectory())
+    sinty.RunApp<ScannerApp>(
+        applicationId(),
+        "singularity-scanner",
+        "Document Scanner",
+        true,
+        args,
+        fn(host sinty.AppHost) ScannerApp { ScannerApp { host = host quickPending = false } }
+    )
+}

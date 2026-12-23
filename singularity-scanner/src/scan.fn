@@ -1,0 +1,793 @@
+package main
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sinty.imaging as imaging
+import sinty.numeric as num
+import sit
+import sit.gio as gio
+import std.bytes
+import std.text
+import texts
+
+/// Holds one scanned page: its RGB pixels row by row and how it is shown.
+struct ScanPage {
+    Id i32
+    Width i32
+    Height i32
+    Dpi i32
+    Rotation i32
+    RowsDone i32
+    Complete bool
+    Pins i32
+    Listed bool
+    Pixels num.Octets
+    cached Option<sit.Texture>
+
+    fn EnsureRows(&self, rows i32) void {
+        if rows <= self.Height return
+        const grown = num.MaxInt(rows, self.Height + self.Height / 2 + 64)
+        const missing = self.Width * (grown - self.Height) * 3
+        appendWhite(&self.Pixels, missing)
+        self.Height = grown
+    }
+
+    fn CropRows(&self, rows i32) void {
+        if rows <= 0 || rows >= self.Height return
+        self.Pixels.Resize(self.Width * rows * 3)
+        self.Height = rows
+        self.cached = .None
+    }
+
+    /// Stores converted rows; channel is -1 for whole RGB rows, or the one plane they fill.
+    fn PutRows(&self, first i32, channel i32, data num.Octets) void {
+        const rowLength = if channel < 0 { self.Width * 3 } else { self.Width }
+        if rowLength <= 0 return
+        const rows = data.Len() / rowLength
+        self.EnsureRows(first + rows)
+        const start = first * self.Width * 3
+        var index = 0
+        while index < rows * rowLength {
+            const target = if channel < 0 { start + index } else { start + index * 3 + channel }
+            self.Pixels.Set(target, data.At(index))
+            index += 1
+        }
+    }
+
+    fn Texture(&self) sit.Texture {
+        match self.cached {
+            Some(found): { return found }
+            None: {}
+        }
+        const data = self.Pixels.ToBytes() else { bytes.FromText("") }
+        const stride = u64.From(self.Width * 3) else { 0 }
+        const made = sit.NewMemoryTexture(self.Width, self.Height, .R8G8B8, data, stride)
+        self.cached = .Some(made)
+        made
+    }
+
+    /// Returns the pixels as the page is shown, turned by its rotation.
+    fn Pixbuf(self) imaging.Raster {
+        const raster = imaging.Raster {
+            Width = self.Width
+            Height = self.Height
+            Channels = 3
+            Pixels = self.Pixels.Slice(0, self.Width * self.Height * 3)
+        }
+        if self.Rotation == 90 return raster.Oriented(6)
+        if self.Rotation == 180 return raster.Oriented(3)
+        if self.Rotation == 270 return raster.Oriented(8)
+        raster
+    }
+}
+
+/// What the window and the intents read about a page.
+struct PageFacts {
+    Id i32
+    Width i32
+    Height i32
+    Dpi i32
+    Rotation i32
+    RowsDone i32
+    Complete bool
+}
+
+@threadlocal
+var scanPages col.Vec<ScanPage> = col.NewVec<ScanPage>()
+
+@threadlocal
+var nextPageId i32 = 1
+
+fn appendWhite(&pixels num.Octets, amount i32) void {
+    if amount <= 0 return
+    var white = num.NewOctets(0)
+    white.Push(255)
+    while white.Len() < amount {
+        const take = num.MinInt(white.Len(), amount - white.Len())
+        const part = white.Slice(0, take)
+        white.AppendRange(part, 0, take)
+    }
+    pixels.AppendRange(white, 0, amount)
+}
+
+fn reservePageIds(count i32) i32 {
+    nextPageId.Edit(fn(&next i32) i32 capture(count) {
+        const first = next + 0
+        next += count
+        first
+    })
+}
+
+fn addScanPage(id i32, width i32, height i32, dpi i32) void {
+    var pixels = num.NewOctets(0)
+    appendWhite(&pixels, width * height * 3)
+    var made Option<ScanPage> = .Some(ScanPage {
+        Id = id
+        Width = width
+        Height = height
+        Dpi = dpi
+        Rotation = 0
+        RowsDone = 0
+        Complete = false
+        Pins = 0
+        Listed = false
+        Pixels = pixels
+        cached = .None
+    })
+    scanPages.Edit(fn(&pages col.Vec<ScanPage>) void capture(&made) {
+        const page = replace made with .None else { return }
+        pages.Push($page)
+    })
+}
+
+/// Makes a white page and returns its id.
+fn NewScanPage(width i32, height i32, dpi i32) i32 {
+    const id = reservePageIds(1)
+    addScanPage(id, width, height, dpi)
+    id
+}
+
+fn pageSlot(pages col.Vec<ScanPage>, id i32) i32 {
+    var slot = -1
+    pages.Each(fn(index i32, page ScanPage) void capture(id, &slot) {
+        if page.Id == id { slot = index }
+    })
+    slot
+}
+
+fn visitPage(id i32, visit fn(ScanPage) void) bool {
+    scanPages.With(fn(pages col.Vec<ScanPage>) bool capture(id, visit) {
+        const slot = pageSlot(pages, id)
+        if slot < 0 return false
+        pages.Visit(slot, visit)
+        true
+    })
+}
+
+fn editPage(id i32, change fn(&ScanPage) void) bool {
+    scanPages.Edit(fn(&pages col.Vec<ScanPage>) bool capture(id, change) {
+        const slot = pageSlot(pages, id)
+        if slot < 0 return false
+        pages.Edit(slot, change)
+        true
+    })
+}
+
+fn pageFacts(id i32) PageFacts {
+    var facts = PageFacts {
+        Id = id Width = 0 Height = 0 Dpi = 0 Rotation = 0 RowsDone = 0 Complete = false
+    }
+    discard visitPage(id, fn(page ScanPage) void capture(&facts) {
+        facts = PageFacts {
+            Id = page.Id
+            Width = page.Width
+            Height = page.Height
+            Dpi = page.Dpi
+            Rotation = page.Rotation
+            RowsDone = page.RowsDone
+            Complete = page.Complete
+        }
+    })
+    facts
+}
+
+fn pageTexture(id i32) Option<sit.Texture> {
+    var texture Option<sit.Texture> = .None
+    discard editPage(id, fn(&page ScanPage) void capture(&texture) {
+        texture = .Some(page.Texture())
+    })
+    texture
+}
+
+fn pagePixbuf(id i32) imaging.Raster {
+    var raster = imaging.NewRaster(1, 1, 3, 255)
+    discard visitPage(id, fn(page ScanPage) void capture(&raster) { raster = page.Pixbuf() })
+    raster
+}
+
+fn listedPages() col.Vec<i32> {
+    scanPages.With(fn(pages col.Vec<ScanPage>) col.Vec<i32> {
+        var ids = col.NewVec<i32>()
+        pages.Each(fn(index i32, page ScanPage) void capture(&ids) {
+            discard index
+            if page.Listed { ids.Push(page.Id) }
+        })
+        ids
+    })
+}
+
+/// Keeps a page alive while work on it runs, even when it leaves the window.
+fn pinPage(id i32) void {
+    discard editPage(id, fn(&page ScanPage) void { page.Pins += 1 })
+}
+
+fn unpinPage(id i32) void {
+    discard editPage(id, fn(&page ScanPage) void { page.Pins -= 1 })
+    dropLoosePages()
+}
+
+fn unlistPage(id i32) void {
+    discard editPage(id, fn(&page ScanPage) void { page.Listed = false })
+    dropLoosePages()
+}
+
+fn dropLoosePages() void {
+    scanPages.Edit(fn(&pages col.Vec<ScanPage>) void {
+        var index = pages.Len() - 1
+        while index >= 0 {
+            var loose = false
+            pages.Visit(index, fn(page ScanPage) void capture(&loose) {
+                loose = !page.Listed && page.Pins <= 0
+            })
+            if loose { discard pages.RemoveAt(index) }
+            index -= 1
+        }
+    })
+}
+
+/// Swaps the place of a listed page with the listed page at a position.
+fn placePage(id i32, target i32) void {
+    scanPages.Edit(fn(&pages col.Vec<ScanPage>) void capture(id, target) {
+        const from = pageSlot(pages, id)
+        if from < 0 return
+        const moved = pages.RemoveAt(from)
+        var at = pages.Len()
+        var seen = 0
+        pages.Each(fn(index i32, page ScanPage) void capture(target, &at, &seen) {
+            if !page.Listed return
+            if seen == target && index < at { at = index }
+            seen += 1
+        })
+        pages.Insert(at, $moved)
+    })
+}
+
+struct DeviceInfo implements col.Cloner<DeviceInfo> {
+    Name String
+    Vendor String
+    Model String
+    Kind String
+
+    fn Clone(self) DeviceInfo {
+        DeviceInfo {
+            Name = text.Copy(self.Name)
+            Vendor = text.Copy(self.Vendor)
+            Model = text.Copy(self.Model)
+            Kind = text.Copy(self.Kind)
+        }
+    }
+
+    fn Label(self) String {
+        const vendor = texts.TrimSpace(self.Vendor)
+        const model = texts.TrimSpace(self.Model)
+        if vendor == "" || gio.Utf8Strdown(vendor) == "noname" {
+            if model != "" return model
+            return text.Copy(self.Name)
+        }
+        if text.StartsWith(gio.Utf8Strdown(model), gio.Utf8Strdown(vendor)) return model
+        vendor + " " + model
+    }
+}
+
+struct Paper implements col.Cloner<Paper> {
+    Id String
+    Label String
+    WidthMm f64
+    HeightMm f64
+
+    fn Clone(self) Paper {
+        newPaper(self.Id, self.Label, self.WidthMm, self.HeightMm)
+    }
+}
+
+fn newPaper(id String, label String, width f64, height f64) Paper {
+    Paper { Id = text.Copy(id) Label = text.Copy(label) WidthMm = width HeightMm = height }
+}
+
+fn AllPapers() col.Vec<Paper> {
+    var papers = col.NewVec<Paper>()
+    papers.Push(newPaper("a4", "A4", 210.0, 297.0))
+    papers.Push(newPaper("letter", gio.Gettext("Letter"), 215.9, 279.4))
+    papers.Push(newPaper("legal", gio.Gettext("Legal"), 215.9, 355.6))
+    papers.Push(newPaper("a5", "A5", 148.0, 210.0))
+    papers.Push(newPaper("a6", "A6", 105.0, 148.0))
+    papers.Push(newPaper("full", gio.Gettext("Whole Scan Area"), 0.0, 0.0))
+    papers
+}
+
+struct ScanSettings {
+    Device String
+    Source String
+    Mode String
+    Resolution i32
+    Paper String
+
+    fn Clone(self) ScanSettings {
+        ScanSettings {
+            Device = text.Copy(self.Device)
+            Source = text.Copy(self.Source)
+            Mode = text.Copy(self.Mode)
+            Resolution = self.Resolution
+            Paper = text.Copy(self.Paper)
+        }
+    }
+
+    fn Load(&self) void {
+        const file = keyfile.Open(settingsPath(), keyfile.NoFlags()) else { return }
+        const device = file.String("scan", "device") else { return }
+        self.Device = device
+        const source = file.String("scan", "source") else { return }
+        self.Source = source
+        const mode = file.String("scan", "mode") else { return }
+        self.Mode = mode
+        const resolution = file.Integer("scan", "resolution") else { return }
+        self.Resolution = resolution
+        const paper = file.String("scan", "paper") else { return }
+        self.Paper = paper
+    }
+
+    fn Save(self) void {
+        var file = keyfile.New()
+        discard file.SetString("scan", "device", self.Device)
+        discard file.SetString("scan", "source", self.Source)
+        discard file.SetString("scan", "mode", self.Mode)
+        discard file.SetInt64("scan", "resolution", i64.From(self.Resolution))
+        discard file.SetString("scan", "paper", self.Paper)
+        discard gio.MkdirWithParents(gio.PathDirname(settingsPath()), 448)
+        match gio.FileSetContents(settingsPath(), bytes.FromText(file.Text())) {
+            Ok: {}
+            Err(problem): { gio.Warning("singularity-scanner", "scanner: " + problem.Message) }
+        }
+    }
+}
+
+fn settingsPath() String {
+    gio.BuildFilename3(gio.XdgUserConfigDir(), "singularity", "scanner.ini")
+}
+
+fn NewScanSettings() ScanSettings {
+    ScanSettings { Device = "" Source = "" Mode = "" Resolution = 300 Paper = "a4" }
+}
+
+/// What a scanner offers: sources, modes, resolutions and the largest area in millimetres.
+struct DeviceOptions {
+    Sources texts.List
+    Modes texts.List
+    Resolutions col.Vec<i32>
+    MaxWidth f64
+    MaxHeight f64
+
+    fn Clone(self) DeviceOptions {
+        DeviceOptions {
+            Sources = self.Sources.Copy()
+            Modes = self.Modes.Copy()
+            Resolutions = col.CloneInts(self.Resolutions)
+            MaxWidth = self.MaxWidth
+            MaxHeight = self.MaxHeight
+        }
+    }
+
+    fn HasFeeder(self) bool {
+        var index = 0
+        while index < self.Sources.Len() {
+            if IsFeeder(self.Sources.At(index)) return true
+            index += 1
+        }
+        false
+    }
+}
+
+fn IsFeeder(source String) bool {
+    containsAny(gio.Utf8Strdown(source), "feeder", "adf", "duplex")
+}
+
+struct serviceState {
+    busy bool
+    devices col.Vec<DeviceInfo>
+}
+
+@threadlocal
+var scannerService serviceState = serviceState { busy = false devices = col.NewVec<DeviceInfo>() }
+
+fn serviceBusy() bool {
+    scannerService.With(fn(held serviceState) bool { held.busy })
+}
+
+fn setServiceBusy(busy bool) void {
+    scannerService.Edit(fn(&held serviceState) void capture(busy) { held.busy = busy })
+}
+
+fn serviceDevices() col.Vec<DeviceInfo> {
+    scannerService.With(fn(held serviceState) col.Vec<DeviceInfo> { col.CloneVec(held.devices) })
+}
+
+fn listDevices() col.Vec<DeviceInfo> {
+    var found = col.NewVec<DeviceInfo>()
+    bridgeLock()
+    bridgeInit()
+    bridgeClose()
+    const rows = saneDevices()
+    var index = 0
+    while index < rows.Len() {
+        const parts = texts.Split(rows.At(index), 9)
+        index += 1
+        if parts.Len() < 4 || parts.At(0) == "" { continue }
+        found.Push(DeviceInfo {
+            Name = parts.At(0)
+            Vendor = parts.At(1)
+            Model = parts.At(2)
+            Kind = parts.At(3)
+        })
+    }
+    bridgeUnlock()
+    found
+}
+
+/// Looks for scanners on a worker thread, then runs done.
+fn refreshDevices($done fn() void) void {
+    const started = sinty.RunWithResult<col.Vec<DeviceInfo>>(
+        fn() col.Vec<DeviceInfo> { listDevices() },
+        fn(found col.Vec<DeviceInfo>) void capture($done) {
+            var fresh Option<col.Vec<DeviceInfo>> = .Some(col.CloneVec(found))
+            scannerService.Edit(fn(&held serviceState) void capture(&fresh) {
+                const devices = replace fresh with .None else { return }
+                held.devices = $devices
+            })
+            done()
+        }
+    )
+    if !started { gio.Warning("singularity-scanner", "no worker thread") }
+}
+
+fn readOptions(name String) Result<DeviceOptions, String> {
+    var error = ""
+    bridgeLock()
+    bridgeInit()
+    const opened = bridgeOpen(name, &error) != 0
+    if !opened {
+        bridgeUnlock()
+        return .Err(error)
+    }
+    var resolutions = col.NewVec<i32>()
+    const rows = saneResolutions()
+    var index = 0
+    while index < rows.Len() {
+        resolutions.Push(wholeOf(rows.At(index)))
+        index += 1
+    }
+    const options = DeviceOptions {
+        Sources = saneChoices("source")
+        Modes = saneChoices("mode")
+        Resolutions = resolutions
+        MaxWidth = bridgeMaxNumber("br-x")
+        MaxHeight = bridgeMaxNumber("br-y")
+    }
+    bridgeUnlock()
+    .Ok(options)
+}
+
+fn wholeOf(value String) i32 {
+    const parsed = texts.ParseUnsigned(value, 10, 31) else { return 0 }
+    const whole = i32.From(parsed) else { 0 }
+    whole
+}
+
+/// Opens a scanner on a worker thread and hands its options, or why it did not open.
+fn loadDeviceOptions(name String, $done fn(Result<DeviceOptions, String>) void) void {
+    const device = text.Copy(name)
+    const started = sinty.RunWithResult<Result<DeviceOptions, String>>(
+        fn() Result<DeviceOptions, String> capture($device) { readOptions(device) },
+        $done
+    )
+    if !started { gio.Warning("singularity-scanner", "no worker thread") }
+}
+
+fn releaseScanner() void {
+    bridgeLock()
+    bridgeClose()
+    bridgeUnlock()
+}
+
+fn cancelScan() void {
+    bridgeSetCancelled(1)
+    if serviceBusy() { bridgeCancel() }
+}
+
+/// Scans on a worker thread; pages and the end of the scan reach the window through the UI loop.
+fn startScanner(settings ScanSettings, allPages bool) void {
+    if serviceBusy() return
+    setServiceBusy(true)
+    bridgeSetCancelled(0)
+    const job = settings.Clone()
+    const first = reservePageIds(100000)
+    const dispatcher = sit.GetUiDispatcher()
+    const started = sinty.RunWithResult<Option<String>>(
+        fn() Option<String> capture($job, $dispatcher, allPages, first) {
+            scanJob(dispatcher, job, allPages, first)
+        },
+        fn(failure Option<String>) void {
+            setServiceBusy(false)
+            onScanFinished(failure)
+        }
+    )
+    if !started { setServiceBusy(false) }
+}
+
+fn scanJob(dispatcher sit.UiDispatcher, settings ScanSettings, allPages bool, first i32) Option<String> {
+    var error = ""
+    bridgeLock()
+    bridgeInit()
+    if bridgeOpen(settings.Device, &error) == 0 {
+        bridgeUnlock()
+        return .Some(error)
+    }
+    if settings.Source != "" { discard bridgeSetString("source", settings.Source) }
+    if settings.Mode != "" { discard bridgeSetString("mode", settings.Mode) }
+    discard bridgeSetNumber("resolution", f64.From(settings.Resolution))
+    applyPaper(settings.Paper)
+    const failure = scanPagesOf(dispatcher, settings.Resolution, allPages, first)
+    if hasText(failure) { bridgeClose() }
+    bridgeUnlock()
+    failure
+}
+
+fn hasText(value Option<String>) bool {
+    match value {
+        Some(found): {
+            discard found
+            true
+        }
+        None: false
+    }
+}
+
+fn applyPaper(paper String) void {
+    const maxWidth = bridgeMaxNumber("br-x")
+    const maxHeight = bridgeMaxNumber("br-y")
+    if maxWidth <= 0.0 || maxHeight <= 0.0 return
+    discard bridgeSetNumber("tl-x", 0.0)
+    discard bridgeSetNumber("tl-y", 0.0)
+    const papers = AllPapers()
+    var index = 0
+    while index < papers.Len() {
+        const candidate = col.At(papers, index)
+        index += 1
+        if candidate.Id != paper { continue }
+        if candidate.WidthMm <= 0.0 {
+            discard bridgeSetNumber("br-x", maxWidth)
+            discard bridgeSetNumber("br-y", maxHeight)
+            return
+        }
+        discard bridgeSetNumber("br-x", num.Min(candidate.WidthMm, maxWidth))
+        discard bridgeSetNumber("br-y", num.Min(candidate.HeightMm, maxHeight))
+        return
+    }
+}
+
+fn scanPagesOf(dispatcher sit.UiDispatcher, dpi i32, allPages bool, first i32) Option<String> {
+    var pages = 0
+    while bridgeCancelled() == 0 {
+        var error = ""
+        const started = bridgeStart(&error)
+        if started == startNoDocs() {
+            if pages == 0 return .Some(gio.Gettext("There is no paper in the document feeder."))
+            break
+        }
+        if started == 0 {
+            if bridgeCancelled() != 0 { break }
+            if error != "" return .Some(error)
+            return .Some(gio.Gettext("The scanner could not start."))
+        }
+        const params = frameParams()
+        const width = params.PixelsPerLine
+        const rows = if params.Lines > 0 { params.Lines } else { num.Int(f64.From(dpi) * 11.7) }
+        const id = first + pages
+        dispatcher.Post(fn() void capture(id, width, rows, dpi) {
+            addScanPage(id, width, rows, dpi)
+            onPageStarted(id)
+        })
+        match readPage(dispatcher, id, params) {
+            Some(failure): {
+                bridgeCancel()
+                dispatcher.Post(fn() void capture(id) { completePage(id) })
+                if failure == "" return .None
+                return .Some(text.Copy(failure))
+            }
+            None: {}
+        }
+        pages += 1
+        dispatcher.Post(fn() void capture(id) {
+            completePage(id)
+            onPageDone()
+        })
+        if !allPages {
+            bridgeCancel()
+            break
+        }
+    }
+    if bridgeCancelled() != 0 { bridgeCancel() }
+    .None
+}
+
+fn completePage(id i32) void {
+    discard editPage(id, fn(&page ScanPage) void { page.Complete = true })
+    invalidatePage(id)
+}
+
+fn invalidatePage(id i32) void {
+    discard editPage(id, fn(&page ScanPage) void { page.cached = .None })
+    refreshPageView(id)
+}
+
+struct rowBatch {
+    first i32
+    channel i32
+    rows i32
+    data num.Octets
+}
+
+fn emptyBatch(first i32, channel i32) rowBatch {
+    rowBatch { first = first channel = channel rows = 0 data = num.NewOctets(0) }
+}
+
+fn sendRows(dispatcher sit.UiDispatcher, id i32, &batch rowBatch, done i32) void {
+    const first = batch.first
+    const channel = batch.channel
+    const data = batch.data.ToBytes() else { return }
+    batch = emptyBatch(first + batch.rows, channel)
+    dispatcher.Post(fn() void capture(id, first, channel, $data, done) {
+        const rows = num.OctetsOf(data) else { return }
+        discard editPage(id, fn(&page ScanPage) void capture(first, channel, rows, done) {
+            page.PutRows(first, channel, rows)
+            if done >= 0 { page.RowsDone = done }
+        })
+        if done < 0 return
+        invalidatePage(id)
+        onRowsDone(id)
+    })
+}
+
+fn frameChannel(format i32) i32 {
+    if format == frameRed() return 0
+    if format == frameGreen() return 1
+    if format == frameBlue() return 2
+    -1
+}
+
+fn readPage(dispatcher sit.UiDispatcher, id i32, first FrameParams) Option<String> {
+    var params = first
+    const width = first.PixelsPerLine
+    var lastUpdate i64 = 0
+    var rowsMax = 0
+    while true {
+        const lineLength = params.BytesPerLine
+        const channel = frameChannel(params.Format)
+        var batch = emptyBatch(0, channel)
+        var pending = num.NewOctets(0)
+        var row = 0
+        while true {
+            const length = if bridgeCancelled() != 0 { readCancelled() } else { bridgeRead() }
+            if length == readEof() { break }
+            if length < 0 {
+                sendRows(dispatcher, id, &batch, -1)
+                if length == readError() return .Some(saneLastError())
+                return .Some("")
+            }
+            appendChunk(&pending, length)
+            var offset = 0
+            while lineLength > 0 && pending.Len() - offset >= lineLength {
+                convertLine(pending, offset, params, channel, width, &batch.data)
+                batch.rows += 1
+                offset += lineLength
+                row += 1
+            }
+            if offset > 0 { pending = pending.Slice(offset, pending.Len() - offset) }
+            const now = gio.GetMonotonicTime()
+            if now - lastUpdate > 120000 {
+                lastUpdate = now
+                sendRows(dispatcher, id, &batch, num.MaxInt(row, rowsMax))
+            }
+        }
+        sendRows(dispatcher, id, &batch, -1)
+        rowsMax = num.MaxInt(rowsMax, row)
+        if params.LastFrame { break }
+        var error = ""
+        if bridgeStart(&error) != 1 {
+            if error != "" return .Some(error)
+            return .Some(gio.Gettext("The scanner stopped in the middle of a page."))
+        }
+        params = frameParams()
+    }
+    const finalRows = rowsMax
+    dispatcher.Post(fn() void capture(id, finalRows) {
+        discard editPage(id, fn(&page ScanPage) void capture(finalRows) {
+            page.RowsDone = finalRows
+            page.CropRows(finalRows)
+        })
+        invalidatePage(id)
+        onRowsDone(id)
+    })
+    .None
+}
+
+fn bitSet(line num.Octets, start i32, bit i32) bool {
+    ((line.At(start + bit / 8) >> (7 - bit % 8)) & 1) != 0
+}
+
+/// Converts one line as the scanner sends it into a row of RGB pixels, or of one plane when channel is not negative.
+fn convertLine(line num.Octets, start i32, params FrameParams, channel i32, width i32, &out num.Octets) void {
+    const length = params.BytesPerLine
+    if params.Format == frameRgb() {
+        convertRgbLine(line, start, params, width, &out)
+        return
+    }
+    const begin = out.Len()
+    const copies = if channel < 0 { 3 } else { 1 }
+    out.Resize(begin + width * copies)
+    var x = 0
+    while x < width {
+        const value = greyValue(line, start, params.Depth, length, x)
+        out.Set(begin + x * copies, value)
+        if copies == 3 {
+            out.Set(begin + x * 3 + 1, value)
+            out.Set(begin + x * 3 + 2, value)
+        }
+        x += 1
+    }
+}
+
+fn greyValue(line num.Octets, start i32, depth i32, length i32, x i32) i32 {
+    if depth == 1 {
+        if bitSet(line, start, x) return 0
+        return 255
+    }
+    const position = if depth == 16 { x * 2 + 1 } else { x }
+    if position < length return line.At(start + position)
+    255
+}
+
+fn convertRgbLine(line num.Octets, start i32, params FrameParams, width i32, &out num.Octets) void {
+    const length = params.BytesPerLine
+    const samples = width * 3
+    if params.Depth == 8 {
+        const present = num.MinInt(samples, length)
+        out.AppendRange(line, start, present)
+        appendWhite(&out, samples - present)
+        return
+    }
+    if params.Depth != 16 && params.Depth != 1 {
+        appendWhite(&out, samples)
+        return
+    }
+    const begin = out.Len()
+    out.Resize(begin + samples)
+    var index = 0
+    while index < samples {
+        var value = 255
+        if params.Depth == 16 && index * 2 + 1 < length { value = line.At(start + index * 2 + 1) }
+        if params.Depth == 1 && bitSet(line, start, index) { value = 0 }
+        out.Set(begin + index, value)
+        index += 1
+    }
+}

@@ -1,0 +1,104 @@
+package main
+
+import sinty.numeric as num
+import std.bytes
+import std.text
+import texts
+
+extern c fn bridgeLock() void as sinty_scanner_lock
+extern c fn bridgeUnlock() void as sinty_scanner_unlock
+extern c fn bridgeInit() void as sinty_scanner_init
+extern c fn bridgeDevices(&result String) void as sinty_scanner_devices
+extern c fn bridgeOpen(name String, &error String) i32 as sinty_scanner_open
+extern c fn bridgeClose() void as sinty_scanner_close
+extern c fn bridgeChoices(option String, &result String) void as sinty_scanner_choices
+extern c fn bridgeResolutions(&result String) void as sinty_scanner_resolutions
+extern c fn bridgeSetString(option String, value String) i32 as sinty_scanner_set_string
+extern c fn bridgeSetNumber(option String, value f64) i32 as sinty_scanner_set_number
+extern c fn bridgeMaxNumber(option String) f64 as sinty_scanner_max_number
+extern c fn bridgeStart(&error String) i32 as sinty_scanner_start
+extern c fn bridgeParameter(which i32) i32 as sinty_scanner_parameter
+extern c fn bridgeRead() i32 as sinty_scanner_read
+extern c fn bridgeChunk() *const u8 as sinty_scanner_chunk
+extern c fn bridgeLastError(&result String) void as sinty_scanner_last_error
+extern c fn bridgeCancel() void as sinty_scanner_cancel
+extern c fn bridgeSetCancelled(value i32) void as sinty_scanner_set_cancelled
+extern c fn bridgeCancelled() i32 as sinty_scanner_cancelled
+
+fn frameRgb() i32 { 1 }
+
+fn frameRed() i32 { 2 }
+
+fn frameGreen() i32 { 3 }
+
+fn frameBlue() i32 { 4 }
+
+fn readError() i32 { -1 }
+
+fn readEof() i32 { -2 }
+
+fn readCancelled() i32 { -3 }
+
+fn startNoDocs() i32 { 2 }
+
+/// Describes the frame a scanner is about to send.
+struct FrameParams {
+    Format i32
+    LastFrame bool
+    BytesPerLine i32
+    PixelsPerLine i32
+    Lines i32
+    Depth i32
+}
+
+fn frameParams() FrameParams {
+    FrameParams {
+        Format = bridgeParameter(0)
+        LastFrame = bridgeParameter(1) != 0
+        BytesPerLine = bridgeParameter(2)
+        PixelsPerLine = bridgeParameter(3)
+        Lines = bridgeParameter(4)
+        Depth = bridgeParameter(5)
+    }
+}
+
+fn nonEmptyLines(value String) texts.List {
+    texts.Split(value, 10).Without("")
+}
+
+fn saneDevices() texts.List {
+    var rows = ""
+    bridgeDevices(&rows)
+    nonEmptyLines(rows)
+}
+
+fn saneChoices(option String) texts.List {
+    var rows = ""
+    bridgeChoices(option, &rows)
+    nonEmptyLines(rows)
+}
+
+fn saneResolutions() texts.List {
+    var rows = ""
+    bridgeResolutions(&rows)
+    nonEmptyLines(rows)
+}
+
+fn saneLastError() String {
+    var message = ""
+    bridgeLastError(&message)
+    message
+}
+
+fn appendChunk(&target num.Octets, length i32) void {
+    const size = u64.From(length) else { return }
+    // SAFETY: the bridge filled length bytes of its static buffer in the call just before.
+    unsafe {
+        const data = bytes.CopyFromRaw(bridgeChunk(), size) else { return }
+        discard target.AppendBytes(data)
+    }
+}
+
+fn containsAny(value String, first String, second String, third String) bool {
+    text.Contains(value, first) || text.Contains(value, second) || text.Contains(value, third)
+}

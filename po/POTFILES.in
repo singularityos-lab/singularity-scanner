@@ -1,4 +1,4 @@
-src/app.vala
-src/window.vala
-src/scan.vala
-src/export.vala
+legacy/src/app.vala
+legacy/src/window.vala
+legacy/src/scan.vala
+legacy/src/export.vala

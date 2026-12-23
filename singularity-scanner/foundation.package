@@ -1,0 +1,24 @@
+format foundation.package/v1
+name singularity-scanner
+version 0.1.0
+language 1
+fcs strict
+target linux
+source src
+test_source tests
+dependency sit 1.0.0 path ../../libsinty-own/sit/foundation/sit
+dependency sit.gio 1.0.0 path ../../libsinty-own/sit/foundation/gio
+dependency sinty 0.1.62 path ../../libsinty-own/repo/sinty
+dependency sinty.collections ^0.1.0 registry foundation
+dependency sinty.numeric 0.1.4 path ../../libsinty-own/repo/numeric
+dependency sinty.json 0.1.4 path ../../libsinty-own/repo/json
+dependency sinty.imaging 0.1.2 path ../../libsinty-own/repo/imaging
+dependency sinty.pdf 0.1.0 path ../../libsinty-own/repo/pdf
+dependency sinty.textrecognition 0.1.1 path ../../libsinty-own/repo/textrecognition
+dependency sinty.i18n 0.1.6 path ../../libsinty-own/repo/i18n
+dependency gvariant ^0.1.0 registry foundation
+dependency texts ^0.1.15 registry foundation
+dependency keyfile ^0.1.0 registry foundation
+native_source native/sane_bridge.c target linux
+native_link sane target linux
+foreign c scanner-native 0.1.0 path native abi c/v1

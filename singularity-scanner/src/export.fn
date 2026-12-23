@@ -1,0 +1,246 @@
+package main
+
+import sinty.collections as col
+import sinty.imaging as imaging
+import sinty.numeric as num
+import sinty.pdf as pdf
+import sinty.textrecognition as recognition
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+enum ExportFormat {
+    Pdf
+    Png
+    Jpeg
+}
+
+fn FormatFromPath(path String) ExportFormat {
+    const lower = gio.Utf8Strdown(path)
+    if text.EndsWith(lower, ".png") return .Png
+    if text.EndsWith(lower, ".jpg") || text.EndsWith(lower, ".jpeg") return .Jpeg
+    .Pdf
+}
+
+/// Adds .pdf to a path that saves as PDF without saying so.
+fn exportPath(path String) String {
+    if FormatFromPath(path) == .Pdf && !text.EndsWith(gio.Utf8Strdown(path), ".pdf") return path + ".pdf"
+    text.Copy(path)
+}
+
+struct textLayerJob {
+    pages col.Vec<i32>
+    path String
+    at i32
+    sizes col.Vec<i32>
+    found col.Vec<recognition.RecognizedText>
+    done fn(Result<i32, String>) void
+}
+
+@threadlocal
+var textLayerJobs col.Map<textLayerJob> = col.NewMap<textLayerJob>()
+
+@threadlocal
+var nextTextLayerJob u64 = 0
+
+/// Recognizes the text of saved pages one after the other and adds it to the PDF; done gets the number of words.
+fn AddTextLayer(pages col.Vec<i32>, path String, $done fn(Result<i32, String>) void) void {
+    const key = format.U64(nextTextLayerJob.Edit(fn(&next u64) u64 {
+        next += 1
+        next + 0
+    }))
+    pages.Each(fn(index i32, id i32) void {
+        discard index
+        pinPage(id)
+    })
+    var made Option<textLayerJob> = .Some(textLayerJob {
+        pages = col.CloneInts(pages)
+        path = text.Copy(path)
+        at = 0
+        sizes = col.NewVec<i32>()
+        found = col.NewVec<recognition.RecognizedText>()
+        done = $done
+    })
+    textLayerJobs.Edit(fn(&jobs col.Map<textLayerJob>) void capture(key, &made) {
+        const job = replace made with .None else { return }
+        jobs.Set(key, $job)
+    })
+    stepTextLayer(key)
+}
+
+fn stepTextLayer(key String) void {
+    var page = -1
+    textLayerJobs.With(fn(jobs col.Map<textLayerJob>) void capture(key, &page) {
+        discard jobs.Visit(key, fn(job textLayerJob) void capture(&page) {
+            if job.at < job.pages.Len() { page = col.IntAt(job.pages, job.at) }
+        })
+    })
+    if page < 0 {
+        finishTextLayer(key, .None)
+        return
+    }
+    const raster = pagePixbuf(page)
+    const width = raster.Width
+    const height = raster.Height
+    const next = text.Copy(key)
+    const started = recognizePixbuf(raster, fn(
+        result Result<recognition.RecognizedText, recognition.RecognitionError>
+    ) void capture($next, width, height) {
+        match result {
+            Ok(found): {
+                keepRecognized(next, found, width, height)
+                stepTextLayer(next)
+            }
+            Err(problem): finishTextLayer(next, .Some(text.Copy(problem.Message)))
+        }
+    })
+    if !started { finishTextLayer(key, .Some("no worker thread")) }
+}
+
+fn recognizePixbuf(
+    raster imaging.Raster,
+    $done fn(Result<recognition.RecognizedText, recognition.RecognitionError>) void
+) bool {
+    const texture = rasterTexture(raster) else { return false }
+    recognition.DefaultRecognizer().RecognizeTextureAsync(texture, $done)
+}
+
+fn rasterTexture(raster imaging.Raster) Option<sit.Texture> {
+    const data = raster.Pixels.ToBytes() else { return .None }
+    const stride = u64.From(raster.Width * 3) else { return .None }
+    .Some(sit.NewMemoryTexture(raster.Width, raster.Height, .R8G8B8, data, stride))
+}
+
+fn keepRecognized(key String, found recognition.RecognizedText, width i32, height i32) void {
+    textLayerJobs.Edit(fn(&jobs col.Map<textLayerJob>) void capture(key, found, width, height) {
+        discard jobs.Edit(key, fn(&job textLayerJob) void capture(found, width, height) {
+            job.found.Push(found.Clone())
+            job.sizes.Push(width)
+            job.sizes.Push(height)
+            job.at += 1
+        })
+    })
+}
+
+fn finishTextLayer(key String, problem Option<String>) void {
+    const taken = textLayerJobs.Edit(fn(&jobs col.Map<textLayerJob>) Option<textLayerJob> capture(key) {
+        jobs.Remove(key)
+    })
+    const job = taken else { return }
+    const result = match problem {
+        Some(message): Result<i32, String>.Err(text.Copy(message))
+        None: writeTextLayer(job)
+    }
+    job.pages.Each(fn(index i32, id i32) void {
+        discard index
+        unpinPage(id)
+    })
+    reportTextLayer(job, result)
+}
+
+fn reportTextLayer(job textLayerJob, result Result<i32, String>) void {
+    answer(job.done, result)
+}
+
+fn answer(done fn(Result<i32, String>) void, result Result<i32, String>) void { done(result) }
+
+fn writeTextLayer(job textLayerJob) Result<i32, String> {
+    const opened = pdf.OpenFile(job.path, "") else error { return .Err(text.Copy(error.Message)) }
+    var document = $opened
+    var found = 0
+    var index = 0
+    while index < job.found.Len() && index < document.PageCount() {
+        const box = document.PageBox(index, "CropBox")
+        const words = placedWords(job, index, box)
+        found += pdf.AddTextLayer(&document, index, words)
+        index += 1
+    }
+    if found > 0 {
+        pdf.SaveToFile(&document, job.path, pdf.NewSaveOptions()) else error {
+            return .Err(text.Copy(error.Message))
+        }
+    }
+    .Ok(found)
+}
+
+fn placedWords(job textLayerJob, index i32, box num.Numbers) col.Vec<pdf.OcrWord> {
+    const left = box.At(0)
+    const bottom = box.At(1)
+    const height = box.At(3) - bottom
+    const scaleX = (box.At(2) - left) / f64.From(col.IntAt(job.sizes, index * 2))
+    const scaleY = height / f64.From(col.IntAt(job.sizes, index * 2 + 1))
+    var words = col.NewVec<pdf.OcrWord>()
+    job.found.Visit(index, fn(page recognition.RecognizedText) void capture(&words, left, bottom, height, scaleX, scaleY) {
+        page.Words.Each(fn(at i32, word recognition.TextWord) void capture(&words, left, bottom, height, scaleX, scaleY) {
+            discard at
+            if texts.TrimSpace(word.Text) == "" return
+            words.Push(pdf.OcrWord {
+                Text = text.Copy(word.Text)
+                Box = pdf.RectOf(
+                    left + word.X * scaleX,
+                    bottom + height - (word.Y + word.Height) * scaleY,
+                    left + (word.X + word.Width) * scaleX,
+                    bottom + height - word.Y * scaleY
+                )
+            })
+        })
+    })
+    words
+}
+
+/// Returns the file name of one image among several.
+fn Numbered(path String, index i32, total i32) String {
+    if total <= 1 return text.Copy(path)
+    const suffix = "-" + format.I64(i64.From(index + 1))
+    const slash = gio.Utf8Strrchr(path, 47)
+    const dot = gio.Utf8Strrchr(path, 46)
+    if dot <= slash return path + suffix
+    const at = u64.From(dot) else { return path + suffix }
+    texts.Slice(path, 0, at) + suffix + texts.Slice(path, at, text.ByteLen(path))
+}
+
+fn SavePages(pages col.Vec<i32>, path String, quality i32) Result<void, String> {
+    const kind = FormatFromPath(path)
+    if kind == .Pdf return savePdf(pages, path, quality)
+    var index = 0
+    while index < pages.Len() {
+        const raster = pagePixbuf(col.IntAt(pages, index))
+        const target = Numbered(path, index, pages.Len())
+        const encoded = if kind == .Png { imaging.EncodePng(raster) } else { imaging.EncodeJpeg(raster, quality) }
+        const data = encoded else { return .Err(gio.Gettext("Couldn't write the file.")) }
+        const raw = data.ToBytes() else { return .Err(gio.Gettext("Couldn't write the file.")) }
+        gio.FileSetContents(target, raw) else error { return .Err(text.Copy(error.Message)) }
+        index += 1
+    }
+    .Ok
+}
+
+fn savePdf(pages col.Vec<i32>, path String, quality i32) Result<void, String> {
+    if pages.Len() == 0 return .Err(gio.Gettext("There are no pages to save."))
+    var document = pdf.NewDocument()
+    const info = document.Info()
+    document.Objects.Set(info, "Creator", document.Objects.Text("Singularity Document Scanner"))
+    var index = 0
+    while index < pages.Len() {
+        const id = col.IntAt(pages, index)
+        const raster = pagePixbuf(id)
+        const dpi = f64.From(pageFacts(id).Dpi)
+        const width = f64.From(raster.Width) * 72.0 / dpi
+        const height = f64.From(raster.Height) * 72.0 / dpi
+        const data = imaging.EncodeJpeg(raster, quality) else {
+            return .Err(gio.Gettext("Couldn't write the file."))
+        }
+        const image = pdf.JpegImage(&document, data) else {
+            return .Err(gio.Gettext("Couldn't write the file."))
+        }
+        discard pdf.InsertBlankPage(&document, index, width, height)
+        discard pdf.AddImage(&document, index, image, pdf.RectOf(0.0, 0.0, width, height))
+        index += 1
+    }
+    pdf.SaveToFile(&document, path, pdf.NewSaveOptions()) else {
+        return .Err(gio.Gettext("Couldn't write the file."))
+    }
+    .Ok
+}

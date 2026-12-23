@@ -1,0 +1,215 @@
+package main
+
+import sinty
+import sit
+import sit.gio as gio
+import texts
+
+fn applicationId() String { "dev.sinty.scanner" }
+
+/// The state of the application: the host that runs it and a scan asked for before the window shows.
+struct ScannerApp implements sinty.AppState<ScannerApp> {
+    host sinty.AppHost
+    quickPending bool
+
+    fn Startup(&self, host sinty.AppHost) void {
+        loadStyle()
+        const application = host.Application
+        application.SetMenubar(buildMenu())
+        installIntents(host)
+        discard application.AddAction("settings", settingsCode())
+        discard application.AddAction("quick-scan", quickScanCode())
+        application.SetAccels("app.quit", ["<Control>q"])
+        application.SetAccels("win.close", ["<Control>w"])
+        application.SetAccels("win.scan", ["<Control>Return"])
+        application.SetAccels("win.save", ["<Control>s"])
+        application.SetAccels("win.settings", ["<Control>comma"])
+    }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        if arguments.Contains("--quick-scan") { self.quickPending = true }
+        sinty.CommandLineRequest(arguments, directory)
+    }
+
+    fn Message(&self, code u64, $item Option<sinty.EventItem>) void {
+        discard item
+        if code == scanBubbleCode() {
+            scanBubblePressed()
+            return
+        }
+        if code == closeWindowCode() {
+            closeScannerWindow()
+            return
+        }
+        if code == settingsCode() {
+            if !sinty.OpenAppSettings(applicationId()) {
+                gio.Warning("singularity-scanner", "Failed to open settings")
+            }
+            return
+        }
+        if code == quickScanCode() {
+            self.quickPending = true
+            discard self.showWindow()
+        }
+    }
+
+    fn showWindow(&self) sit.Window {
+        const window = scannerWindowFor(self.host)
+        window.Frame.Present()
+        if self.quickPending {
+            self.quickPending = false
+            quickScan()
+        }
+        window.Frame.Window
+    }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<ScannerApp> {
+        const quiet = match request.Kind {
+            Service: true
+            _: false
+        }
+        var plan = sinty.NewStartupPlan<ScannerApp>(.Structured)
+        plan.Version = "scanner-1"
+        var step = if quiet {
+            sinty.MainTask<ScannerApp>("ready", .Prepare, fn(&app ScannerApp, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                discard app
+                discard context
+                .Ok
+            })
+        } else {
+            sinty.MainTask<ScannerApp>("window", .Shell, fn(&app ScannerApp, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                context.SetWindow(.Some(app.showWindow()))
+                .Ok
+            })
+        }
+        step.Reaches(.ShellReady)
+        step.Reaches(.ContentReady)
+        step.Reaches(.Interactive)
+        plan.Add($step)
+        plan
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void {
+        discard request
+        discard self.showWindow()
+    }
+
+    fn PrepareMove(&self) Result<void, sinty.MigrationError> { prepareMove() }
+
+    fn SaveModel(&self) sinty.Variant {
+        var empty = sinty.NewVariantBuilder("a{sv}")
+        empty.End()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        discard model
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String {
+        const shown = currentWindow() else { return "" }
+        if sameWindow(shown.Frame.Window, window) return "scanner"
+        ""
+    }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        discard window
+        saveMigration()
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        if kind != "scanner" return .None
+        match currentWindow() {
+            Some(old): old.Frame.Destroy()
+            None: {}
+        }
+        const window = NewScannerWindow(self.host.Application, self.host.Emitter())
+        if !restoreMigration(data) return .None
+        .Some(window.Frame.Window)
+    }
+
+    fn WaitForWindow(&self, window sit.Window, code u64) bool {
+        discard window
+        waitForSearch(self.host.Emitter(), code)
+    }
+}
+
+fn settingsCode() u64 { 3 }
+
+fn quickScanCode() u64 { 4 }
+
+fn sameWindow(left sit.Window, right sit.Window) bool {
+    left.Id().Slot == right.Id().Slot && left.Id().Generation == right.Id().Generation
+}
+
+/// Returns the scanner window, opening it when there is none.
+fn scannerWindowFor(host sinty.AppHost) ScannerWindow {
+    match currentWindow() {
+        Some(window): window
+        None: NewScannerWindow(host.Application, host.Emitter())
+    }
+}
+
+fn loadStyle() void {
+    const display = sit.DisplayGetDefault() else { return }
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(scannerStyle())
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 1)
+}
+
+fn menuPair(label String, command String) texts.List {
+    var entries = texts.NewList()
+    entries.Append(gio.Gettext(label))
+    entries.Append(command + "")
+    entries
+}
+
+fn menuPairs(firstLabel String, firstAction String, secondLabel String, secondAction String) texts.List {
+    var entries = menuPair(firstLabel, firstAction)
+    entries.Append(gio.Gettext(secondLabel))
+    entries.Append(secondAction + "")
+    entries
+}
+
+fn buildMenu() sit.Menu {
+    const menu = sit.NewMenu()
+    const file = sit.NewMenu()
+    file.AppendSection(.None, sinty.MenuSection(menuPairs("Scan a Page", "win.scan", "Scan All Pages", "win.scan-all")))
+    file.AppendSection(.None, sinty.MenuSection(menuPairs("Save…", "win.save", "Save This Page…", "win.save-page")))
+    file.AppendSection(.None, sinty.MenuSection(menuPair("Start Over", "win.clear")))
+    file.AppendSection(.None, sinty.MenuSection(menuPairs("Close Window", "win.close", "Quit", "app.quit")))
+    menu.AppendSubmenu(.Some(gio.Gettext("File")), file)
+    const change = sit.NewMenu()
+    change.AppendSection(.None, sinty.MenuSection(menuPairs("Rotate Left", "win.rotate-left", "Rotate Right", "win.rotate-right")))
+    change.AppendSection(.None, sinty.MenuSection(menuPairs("Move Earlier", "win.move-earlier", "Move Later", "win.move-later")))
+    change.AppendSection(.None, sinty.MenuSection(menuPair("Delete Page", "win.delete-page")))
+    change.AppendSection(.None, sinty.MenuSection(menuPair("Settings", "app.settings")))
+    menu.AppendSubmenu(.Some(gio.Gettext("Edit")), change)
+    const device = sit.NewMenu()
+    device.AppendSection(.None, sinty.MenuSection(menuPair("Scan Settings…", "win.settings")))
+    device.AppendSection(.None, sinty.MenuSection(menuPairs("Stop Scanning", "win.stop", "Look for Scanners Again", "win.refresh")))
+    menu.AppendSubmenu(.Some(gio.Gettext("Scanner")), device)
+    menu
+}
+
+fn scannerStyle() String {
+    ".scan-card {\n" +
+        "    padding: 6px;\n" +
+        "    border-radius: 16px;\n" +
+        "    background: transparent;\n" +
+        "}\n" +
+        ".scan-card:selected {\n" +
+        "    background-color: alpha(@accent_bg_color, 0.14);\n" +
+        "}\n" +
+        ".scan-paper {\n" +
+        "    background-color: white;\n" +
+        "    border-radius: 4px;\n" +
+        "    box-shadow: 0 1px 2px alpha(black, 0.18), 0 6px 18px alpha(black, 0.14);\n" +
+        "}\n" +
+        ".scan-toast {\n" +
+        "    padding: 8px 16px;\n" +
+        "    border-radius: 18px;\n" +
+        "    background-color: alpha(black, 0.7);\n" +
+        "    color: white;\n" +
+        "}\n"
+}
