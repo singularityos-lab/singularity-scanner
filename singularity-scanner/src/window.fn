@@ -753,8 +753,13 @@ fn restorePage(entry sinty.Variant) Result<void, sinty.MigrationError> {
     const texture = sit.NewTextureFromBytes(entry.At(4).DataAsBytes()) else problem {
         return .Err(sinty.MigrationError { Failure = .Failed Message = problem.Message + "" })
     }
-    if texture.GetWidth() != width || texture.GetHeight() != height return .Err(unreadablePage())
-    const pixels = texture.Download(.R8G8B8) else { return .Err(unreadablePage()) }
+    const fits = texture.GetWidth() == width && texture.GetHeight() == height
+    const pixels = texture.Download(.R8G8B8) else {
+        sit.ReleasePaintable(texture)
+        return .Err(unreadablePage())
+    }
+    sit.ReleasePaintable(texture)
+    if !fits return .Err(unreadablePage())
     const source = num.OctetsOf(pixels.Data) else { return .Err(unreadablePage()) }
     const stride = i32.From(pixels.Stride) else { return .Err(unreadablePage()) }
     var packed = num.NewOctets(0)
@@ -1012,7 +1017,10 @@ fn pageMenu(page i32, x f64, y f64) void {
     const popover = menu.Popover
     discard popover.OnClosed(fn() void capture(popover) {
         discard sit.AddIdle(200, fn() bool capture(popover) {
-            if popover.IsAlive() { popover.Unparent() }
+            if popover.IsAlive() {
+                popover.Unparent()
+                sit.ReleaseWidget(popover)
+            }
             false
         })
     })
@@ -1064,6 +1072,7 @@ fn removePage(page i32) void {
     dropCard(page)
     unlistPage(page)
     window.grid.Remove(card.child)
+    sit.ReleaseWidget(card.child)
     setDirty(listedPages().Len() > 0)
     syncWindow()
 }
@@ -1081,7 +1090,10 @@ fn clearPages() void {
         const page = col.IntAt(pages, index)
         index += 1
         match cardOf(page) {
-            Some(card): window.grid.Remove(card.child)
+            Some(card): {
+                window.grid.Remove(card.child)
+                sit.ReleaseWidget(card.child)
+            }
             None: {}
         }
         dropCard(page)
