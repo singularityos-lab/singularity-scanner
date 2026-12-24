@@ -725,32 +725,38 @@ fn saveMigration() sinty.Variant {
     data.End()
 }
 
-/// Puts back the pages of a moved window; false when one cannot be read.
-fn restoreMigration(data sinty.Variant) bool {
+/// Puts back the pages of a moved window, or says which failure stops the move.
+fn restoreMigration(data sinty.Variant) Result<void, sinty.MigrationError> {
     match data.Lookup("pages") {
         Some(list): {
             var index = 0
             while index < list.Len() {
-                if !restorePage(list.At(index)) return false
+                restorePage(list.At(index)) else problem { return .Err(problem) }
                 index += 1
             }
         }
         None: {}
     }
     setDirty(data.LookupBool("dirty", false))
-    true
+    .Ok
 }
 
-fn restorePage(entry sinty.Variant) bool {
+fn unreadablePage() sinty.MigrationError {
+    sinty.MigrationError { Failure = .Invalid Message = gio.Gettext("Couldn't read a scanned page") }
+}
+
+fn restorePage(entry sinty.Variant) Result<void, sinty.MigrationError> {
     const width = entry.At(0).Int32()
     const height = entry.At(1).Int32()
     const dpi = entry.At(2).Int32()
     const rotation = entry.At(3).Int32()
-    const texture = sit.NewTextureFromBytes(entry.At(4).DataAsBytes()) else { return false }
-    if texture.GetWidth() != width || texture.GetHeight() != height return false
-    const pixels = texture.Download(.R8G8B8) else { return false }
-    const source = num.OctetsOf(pixels.Data) else { return false }
-    const stride = i32.From(pixels.Stride) else { return false }
+    const texture = sit.NewTextureFromBytes(entry.At(4).DataAsBytes()) else problem {
+        return .Err(sinty.MigrationError { Failure = .Failed Message = problem.Message + "" })
+    }
+    if texture.GetWidth() != width || texture.GetHeight() != height return .Err(unreadablePage())
+    const pixels = texture.Download(.R8G8B8) else { return .Err(unreadablePage()) }
+    const source = num.OctetsOf(pixels.Data) else { return .Err(unreadablePage()) }
+    const stride = i32.From(pixels.Stride) else { return .Err(unreadablePage()) }
     var packed = num.NewOctets(0)
     var y = 0
     while y < height {
@@ -765,7 +771,7 @@ fn restorePage(entry sinty.Variant) bool {
         held.Complete = true
     })
     addPage(page)
-    true
+    .Ok
 }
 
 fn quickScan() void {

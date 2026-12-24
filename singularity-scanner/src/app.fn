@@ -11,6 +11,7 @@ fn applicationId() String { "dev.sinty.scanner" }
 struct ScannerApp implements sinty.AppState<ScannerApp> {
     host sinty.AppHost
     quickPending bool
+    rebuildFault Option<sinty.MigrationError>
 
     fn Startup(&self, host sinty.AppHost) void {
         loadStyle()
@@ -124,9 +125,14 @@ struct ScannerApp implements sinty.AppState<ScannerApp> {
             None: {}
         }
         const window = NewScannerWindow(self.host.Application, self.host.Emitter())
-        if !restoreMigration(data) return .None
+        restoreMigration(data) else problem {
+            self.rebuildFault = .Some(problem)
+            return .None
+        }
         .Some(window.Frame.Window)
     }
+
+    fn RebuildFault(&self) Option<sinty.MigrationError> { replace self.rebuildFault with .None }
 
     fn WaitForWindow(&self, window sit.Window, code u64) bool {
         discard window

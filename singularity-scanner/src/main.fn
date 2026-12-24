@@ -18,6 +18,6 @@ fn main(args [String]) i32 {
         "Document Scanner",
         true,
         args,
-        fn(host sinty.AppHost) ScannerApp { ScannerApp { host = host quickPending = false } }
+        fn(host sinty.AppHost) ScannerApp { ScannerApp { host = host quickPending = false rebuildFault = .None } }
     )
 }
