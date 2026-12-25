@@ -45,6 +45,7 @@ if get_option('legacy_vala')
   test('export', test_export)
 elif get_option('foundation_binary') == ''
   foundationc = find_program('foundationc')
+  run_command('foundation', 'package', 'prepare', meson.current_source_dir() / 'singularity-scanner', check: true)
   custom_target('singularity-scanner',
     output: 'singularity-scanner',
     command: [foundationc, 'build', meson.current_source_dir() / 'singularity-scanner',
