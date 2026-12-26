@@ -2,9 +2,9 @@
 
 > [!IMPORTANT]
 > Report bugs and request features in the
-> [Singularity Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
+> [Sinty Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
 
-Document Scanner for the [Singularity Desktop Environment](https://github.com/singularityos-lab): scan documents and photos to PDF or images.
+Document Scanner for the [Sinty Desktop Environment](https://github.com/singularityos-lab): scan documents and photos to PDF or images.
 
 ## Requirements
 
