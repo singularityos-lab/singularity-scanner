@@ -221,7 +221,7 @@ fn savePdf(pages col.Vec<i32>, path String, quality i32) Result<void, String> {
     if pages.Len() == 0 return .Err(gio.Gettext("There are no pages to save."))
     var document = pdf.NewDocument()
     const info = document.Info()
-    document.Objects.Set(info, "Creator", document.Objects.Text("Singularity Document Scanner"))
+    document.Objects.Set(info, "Creator", document.Objects.Text("Sinty Document Scanner"))
     var index = 0
     while index < pages.Len() {
         const id = col.IntAt(pages, index)
