@@ -1,0 +1,275 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-scanner\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%d dpi, %s"
+msgstr "%d ppp, %s"
+
+msgid "Black and White"
+msgstr "Blanco y negro"
+
+msgid "Close Window"
+msgstr "Cerrar ventana"
+
+msgid "Color"
+msgstr "Color"
+
+msgid "Colors"
+msgstr "Colores"
+
+msgid "Copy Text"
+msgstr "Copiar texto"
+
+msgid "Could Not Recognize Text"
+msgstr "No se pudo reconocer el texto"
+
+msgid "Could Not Save"
+msgstr "No se pudo guardar"
+
+msgid "Couldn't open the scanner."
+msgstr "No se pudo abrir el escáner."
+
+msgid "Couldn't read a scanned page"
+msgstr "No se pudo leer una página escaneada"
+
+msgid "Couldn't write the file."
+msgstr "No se pudo escribir el archivo."
+
+msgid "Delete"
+msgstr "Eliminar"
+
+msgid "Delete Page"
+msgstr "Eliminar página"
+
+msgid "Discard"
+msgstr "Descartar"
+
+msgid "Discard the Scanned Pages?"
+msgstr "¿Descartar las páginas escaneadas?"
+
+msgid "Document Feeder"
+msgstr "Alimentador de documentos"
+
+msgid "Document Feeder, Both Sides"
+msgstr "Alimentador, ambas caras"
+
+msgid "Document Scanner"
+msgstr "Escáner de documentos"
+
+msgid "Done"
+msgstr "Listo"
+
+msgid "Edit"
+msgstr "Editar"
+
+msgid "Feed a stack of pages through the document feeder"
+msgstr "Pasa una pila de hojas por el alimentador de documentos"
+
+msgid "File"
+msgstr "Archivo"
+
+msgid "Glass"
+msgstr "Cristal"
+
+msgid "Grayscale"
+msgstr "Escala de grises"
+
+msgid "Halftone"
+msgstr "Medios tonos"
+
+msgid "JPEG Image"
+msgstr "Imagen JPEG"
+
+msgid "Legal"
+msgstr "Legal"
+
+msgid "Letter"
+msgstr "Carta"
+
+msgid "Look Again"
+msgstr "Buscar otra vez"
+
+msgid "Look for Scanners Again"
+msgstr "Buscar escáneres otra vez"
+
+msgid "Move Earlier"
+msgstr "Mover antes"
+
+msgid "Move Later"
+msgstr "Mover después"
+
+msgid "No scanner found. Check that it is connected and on, or on the same network."
+msgstr "No se encontró ningún escáner. Comprueba que esté conectado y encendido, o en la misma red."
+
+msgid "No text found on this page"
+msgstr "No se encontró texto en esta página"
+
+msgid "PDF Document"
+msgstr "Documento PDF"
+
+msgid "PNG Image"
+msgstr "Imagen PNG"
+
+#, c-format
+msgid "Page %d"
+msgstr "Página %d"
+
+msgid "Paper From"
+msgstr "Papel desde"
+
+msgid "Paper Size"
+msgstr "Tamaño de papel"
+
+msgid "Place the page face down on the glass"
+msgstr "Coloca la página boca abajo sobre el cristal"
+
+msgid "Quality"
+msgstr "Calidad"
+
+msgid "Quit"
+msgstr "Salir"
+
+msgid "Ready to scan."
+msgstr "Listo para escanear."
+
+#, c-format
+msgid "Recognizing text in %s"
+msgstr "Reconociendo el texto en %s"
+
+msgid "Rotate Left"
+msgstr "Girar a la izquierda"
+
+msgid "Rotate Right"
+msgstr "Girar a la derecha"
+
+msgid "Save"
+msgstr "Guardar"
+
+msgid "Save Scan"
+msgstr "Guardar escaneo"
+
+msgid "Save This Page"
+msgstr "Guardar esta página"
+
+msgid "Save This Page…"
+msgstr "Guardar esta página…"
+
+#, c-format
+msgid "Saved %s"
+msgstr "%s guardado"
+
+#, c-format
+msgid "Saved %s without searchable text"
+msgstr "%s guardado sin texto que se pueda buscar"
+
+#, c-format
+msgid "Saved %s, the text is searchable"
+msgstr "%s guardado, con texto que se puede buscar"
+
+msgid "Save…"
+msgstr "Guardar…"
+
+msgid "Scan"
+msgstr "Escanear"
+
+#, c-format
+msgid "Scan %s.pdf"
+msgstr "Escaneo %s.pdf"
+
+msgid "Scan All"
+msgstr "Escanear todo"
+
+msgid "Scan All Pages"
+msgstr "Escanear todas las páginas"
+
+msgid "Scan Settings"
+msgstr "Ajustes de escaneo"
+
+msgid "Scan Settings…"
+msgstr "Ajustes de escaneo…"
+
+msgid "Scan a Page"
+msgstr "Escanear una página"
+
+msgid "Scan with the last settings"
+msgstr "Escanear con los últimos ajustes"
+
+#, c-format
+msgid "Scanned Text %s.txt"
+msgstr "Texto escaneado %s.txt"
+
+msgid "Scanner"
+msgstr "Escáner"
+
+msgid "Scanner, color, quality and paper size"
+msgstr "Escáner, color, calidad y tamaño del papel"
+
+msgid "Scanning Stopped"
+msgstr "Escaneo detenido"
+
+#, c-format
+msgid "Scanning with %s"
+msgstr "Escaneando con %s"
+
+msgid "Search for scanners once more"
+msgstr "Buscar escáneres una vez más"
+
+msgid "Searching for scanners…"
+msgstr "Buscando escáneres…"
+
+msgid "Send Text to Write"
+msgstr "Enviar el texto a Write"
+
+msgid "Settings"
+msgstr "Ajustes"
+
+msgid "Start Over"
+msgstr "Empezar de nuevo"
+
+msgid "Stop"
+msgstr "Detener"
+
+msgid "Stop Scanning"
+msgstr "Detener el escaneo"
+
+msgid "Text copied"
+msgstr "Texto copiado"
+
+msgid "The Scanner Is Not Available"
+msgstr "El escáner no está disponible"
+
+msgid "The pages have not been saved."
+msgstr "Las páginas no se han guardado."
+
+msgid "The scanner could not start."
+msgstr "El escáner no pudo iniciarse."
+
+msgid "The scanner stopped in the middle of a page."
+msgstr "El escáner se detuvo en mitad de una página."
+
+msgid "There are no pages to save."
+msgstr "No hay páginas que guardar."
+
+msgid "There is no paper in the document feeder."
+msgstr "No hay papel en el alimentador de documentos."
+
+msgid "Wait for the scan to finish before moving Document Scanner"
+msgstr "Espera a que termine el escaneo antes de mover Escáner de documentos"
+
+msgid "Whole Scan Area"
+msgstr "Toda el área de escaneo"
+
+msgid "documents"
+msgstr "documentos"
+
+msgid "draft"
+msgstr "borrador"
+
+msgid "photos"
+msgstr "fotos"

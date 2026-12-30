@@ -1,6 +1,10 @@
 [Desktop Entry]
 Name=Document Scanner
+Name[es]=Escáner de documentos
+Name[it]=Scanner di documenti
 Comment=Scan documents and photos to PDF or images
+Comment[es]=Escanea documentos y fotos a PDF o imágenes
+Comment[it]=Scansiona documenti e foto in PDF o immagini
 Exec=singularity-scanner
 Icon=dev.sinty.scanner
 Terminal=false
@@ -8,9 +12,13 @@ Type=Application
 Categories=Graphics;Scanning;
 X-Sinty-FormFactors=desktop;tablet;phone
 Keywords=scan;scanner;document;pdf;sane;paper;
+Keywords[es]=escanear;escáner;documento;pdf;sane;papel;
+Keywords[it]=scansione;scanner;documento;pdf;sane;carta;
 StartupWMClass=dev.sinty.scanner
 Actions=quick-scan;
 
 [Desktop Action quick-scan]
 Name=Quick Scan
+Name[es]=Escaneo rápido
+Name[it]=Scansione rapida
 Exec=singularity-scanner --quick-scan
